@@ -640,7 +640,11 @@ sb_apply_config() {
 
   if [ "$DRY_RUN" -eq 1 ]; then
     sv_log "  [dry-run] применил бы ${SB_CONFIG} (${SB_ROLE}/${SB_TRANSPORT}):"
-    sv_run_sh "$SB_BIN check -c '$new'"
+    if ! "$SB_BIN" check -c "$new"; then
+      sv_err "sing-box check не прошёл: конфиг НЕ был бы применён"
+      return 1
+    fi
+    sv_ok "sing-box check: OK (dry-run, ничего не применено)"
     sed 's/^/    /' "$new"
     return 0
   fi
