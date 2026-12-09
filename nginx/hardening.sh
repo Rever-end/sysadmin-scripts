@@ -151,8 +151,11 @@ ng_report() {
   sv_log "ничего не изменено - это только отчёт"
 }
 
-# --- блок TLS в маркерных границах ------------------------------------------
-ng_marker_block() {
+# --- маркерные блоки --------------------------------------------------------
+NG_HTDIR="/etc/nginx/sysadmin"
+NG_HTPASSWD="${NG_HTDIR}/htpasswd"
+
+ng_tls_block() {
   local hsts="$1" ocsp="$2"
   printf '    # >>> sysadmin:nginx-tls >>>\n'
   printf '    # управляется sysadmin-nginx, руками не править\n'
@@ -168,52 +171,154 @@ ng_marker_block() {
   printf '    # <<< sysadmin:nginx-tls <<<\n'
 }
 
+ng_auth_block() {
+  printf '    # >>> sysadmin:nginx-auth >>>\n'
+  printf '    auth_basic "restricted";\n'
+  printf '    auth_basic_user_file %s;\n' "$NG_HTPASSWD"
+  printf '    # <<< sysadmin:nginx-auth <<<\n'
+}
+
+# Пользователь добавляется один раз; существующий хэш не перегенерируется,
+# иначе пароль менялся бы при каждом запуске.
+ng_htpasswd_set() {
+  local user="$1" pass="${2:-}" hash tmp
+  mkdir -p "$NG_HTDIR"
+  chmod 700 "$NG_HTDIR"
+  if [ -f "$NG_HTPASSWD" ] && grep -q "^${user}:" "$NG_HTPASSWD" && [ -z "$pass" ]; then
+    sv_ok "пользователь ${user} уже есть в htpasswd, пароль не меняю"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    sv_log "  [dry-run] htpasswd: добавил бы пользователя ${user}"
+    return 0
+  fi
+    return 0
+  fi
+  if [ -z "$pass" ]; then
+    pass="$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-16)"
+    sv_warn "пароль для ${user}: ${pass}"
+    sv_warn "сохрани его сейчас - второй раз не покажу"
+  fi
+  hash="$(openssl passwd -apr1 "$pass")"
+  tmp="$(mktemp "${TMPDIR:-/tmp}/htpasswd.XXXXXX")"
+  if [ -f "$NG_HTPASSWD" ]; then
+    grep -v "^${user}:" "$NG_HTPASSWD" >"$tmp" || true
+  fi
+  printf '%s:%s\n' "$user" "$hash" >>"$tmp"
+  sv_backup_file "$NG_HTPASSWD"
+  install -m 640 "$tmp" "$NG_HTPASSWD"
+  rm -f "$tmp"
+  sv_note_change "htpasswd: пользователь ${user}"
+  sv_ok "htpasswd: ${user} добавлен"
+}
+
+# Вставляет auth_basic off внутрь указанных location-блоков.
+ng_auth_off() {
+  local real="$1" paths="$2" tmp p added=0 missing=""
+  [ -n "$paths" ] || return 0
+  tmp="$(mktemp "${TMPDIR:-/tmp}/nginx-authoff.XXXXXX")"
+  NG_PATHS="$paths" awk '
+    function wanted(loc,   i, n, arr) {
+      n = split(ENVIRON["NG_PATHS"], arr, ",")
+      for (i = 1; i <= n; i++) {
+        gsub(/^[ \t]+|[ \t]+$/, "", arr[i])
+        if (arr[i] == loc) return 1
+      }
+      return 0
+    }
+    /^[ \t]*# >>> sysadmin:nginx-auth-off >>>/ { skip = 1; next }
+    skip && /^[ \t]*# <<< sysadmin:nginx-auth-off <<</ { skip = 0; next }
+    skip { next }
+    {
+      print
+      if ($0 ~ /^[ \t]*location[ \t]/) {
+        loc = $0
+        sub(/[ \t]*\{.*$/, "", loc)
+        sub(/^[ \t]*location[ \t]+/, "", loc)
+        loc = loc "\x27"
+        gsub(/\x27/, "", loc)
+        if (wanted(loc)) {
+          print "        # >>> sysadmin:nginx-auth-off >>>"
+          print "        auth_basic off;"
+          print "        # <<< sysadmin:nginx-auth-off <<<"
+          print "        proxy_set_header Authorization $http_authorization;"
+          found[loc] = 1
+        }
+      }
+    }
+    END {
+      n = split(ENVIRON["NG_PATHS"], arr, ",")
+      for (i = 1; i <= n; i++) {
+        gsub(/^[ \t]+|[ \t]+$/, "", arr[i])
+        if (arr[i] != "" && !found[arr[i]]) print "MISSING " arr[i] > "/dev/stderr"
+      }
+    }
+  ' "$real" >"$tmp" 2>/dev/null
+  if ! grep -q 'sysadmin:nginx-auth-off' "$tmp"; then
+    sv_warn "ни одна локация из '${paths}' не найдена - auth_off не добавлен"
+    rm -f "$tmp"
+    return 1
+  fi
+  cat "$tmp" >"$real"
+  rm -f "$tmp"
+  return 0
+}
+
 ng_apply() {
-  local name="$NG_NAME" hsts="$NG_HSTS" ocsp="$NG_OCSP" file real block before after tmp
+  local name="$NG_NAME" hsts="$NG_HSTS" ocsp="$NG_OCSP" file real tls auth before after tmp expect
   [ -n "$name" ] || sv_die "нужен --server-name (какой vhost правим)"
   sv_require_root
-  sv_require_cmd nginx curl
+  sv_require_cmd nginx curl openssl
   sv_init "$SCRIPT_NAME"
+
+  if [ "$NG_DO_TLS" -eq 0 ] && [ "$NG_AUTH" -eq 0 ]; then
+    sv_die "нечего делать: нужно --basic-auth (и/или не отключать --no-tls)"
+  fi
 
   local esc
   esc="$(printf '%s' "$name" | sed 's/[.[\*^$]/\\&/g')"
   local -a files=()
   mapfile -t files < <(grep -lE "^[[:space:]]*server_name[[:space:]]+[^;]*${esc}" /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf 2>/dev/null || true)
-  if [ "${#files[@]}" -eq 0 ]; then
-    sv_die "не нашёл vhost с server_name ${name}"
-  fi
+  [ "${#files[@]}" -gt 0 ] || sv_die "не нашёл vhost с server_name ${name}"
   file="${files[0]}"
   if [ "${#files[@]}" -gt 1 ]; then
-    sv_warn "server_name ${name} в нескольких файлах: ${files[*]} - беру первый"
+    sv_warn "server_name ${name} в нескольких файлах - беру ${file}"
   fi
   real="$(readlink -f "$file")"
   sv_kv "vhost" "$name"
   sv_kv "файл" "$real"
 
-  block="$(ng_marker_block "$hsts" "$ocsp")"$'\n'
+  if [ "$NG_AUTH" -eq 1 ]; then
+    [ -n "$NG_USER" ] || sv_ask NG_USER "логин для basic auth" "admin"
+    ng_htpasswd_set "$NG_USER" "$NG_PASS"
+    sv_kv "htpasswd" "${NG_HTPASSWD} (${NG_USER})"
+  fi
+
+  tls=""
+  if [ "$NG_DO_TLS" -eq 1 ]; then
+    tls="$(ng_tls_block "$hsts" "$ocsp")"$'\n'
+  fi
+  auth=""
+  if [ "$NG_AUTH" -eq 1 ]; then
+    auth="$(ng_auth_block)"$'\n'
+  fi
 
   before="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "https://${name}/" 2>/dev/null || true)"
   sv_kv "код до" "${before:-нет ответа}"
 
   tmp="$(mktemp "${TMPDIR:-/tmp}/nginx-hard.XXXXXX")"
-  NG_BLOCK="$block" awk '
-    BEGIN { ins = 0 }
-    /^[ \t]*# >>> sysadmin:nginx-tls >>>/ { skip = 1; next }
-    skip && /^[ \t]*# <<< sysadmin:nginx-tls <<</ { skip = 0; next }
-    skip { next }
+  NG_TLS="$tls" NG_AUTH="$auth" NG_DO_TLS="$NG_DO_TLS" NG_DO_AUTH="$NG_AUTH" awk '
+    BEGIN { do_tls = ENVIRON["NG_DO_TLS"] + 0; do_auth = ENVIRON["NG_DO_AUTH"] + 0 }
+    do_tls && /^[ \t]*# >>> sysadmin:nginx-tls >>>/ { skiptls = 1; next }
+    skiptls && /^[ \t]*# <<< sysadmin:nginx-tls <<</ { skiptls = 0; next }
+    do_auth && /^[ \t]*# >>> sysadmin:nginx-auth >>>/ { skipauth = 1; next }
+    skipauth && /^[ \t]*# <<< sysadmin:nginx-auth <<</ { skipauth = 0; next }
+    skiptls || skipauth { next }
     { print }
-    !ins && /^[ \t]*listen[ \t]+443/ { printf "%s", ENVIRON["NG_BLOCK"]; ins = 1 }
+    !ins && /^[ \t]*listen[ \t]+443/ { printf "%s", ENVIRON["NG_TLS"]; printf "%s", ENVIRON["NG_AUTH"]; ins = 1 }
   ' "$real" >"$tmp"
 
-  if ! grep -q 'sysadmin:nginx-tls' "$tmp"; then
+  if ! grep -q 'listen[[:space:]]\+443' "$real"; then
     rm -f "$tmp"
-    sv_die "в ${real} не нашёл 'listen 443' - похоже, это не TLS-vhost"
-  fi
-
-  if cmp -s "$tmp" "$real"; then
-    rm -f "$tmp"
-    sv_ok "уже в нужном состоянии: hsts=${hsts}, ocsp=${ocsp} - правок нет"
-    return 0
+    sv_die "в ${real} нет 'listen 443' - это не TLS-vhost"
   fi
 
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -224,31 +329,70 @@ ng_apply() {
     return 0
   fi
 
-  sv_backup_file "$real"
-  cat "$tmp" >"$real"
-  rm -f "$tmp"
-  sv_note_change "TLS-блок в ${real} (hsts=${hsts}, ocsp=${ocsp})"
+  if cmp -s "$tmp" "$real"; then
+    rm -f "$tmp"
+    sv_ok "серверный блок уже в нужном состоянии - правок нет"
+  else
+    sv_backup_file "$real"
+    cat "$tmp" >"$real"
+    rm -f "$tmp"
+    sv_note_change "server-блок в ${real} (tls=${NG_DO_TLS}, auth=${NG_AUTH})"
+  fi
+
+  if [ -n "$NG_AUTH_OFF" ]; then
+    sv_backup_file "$real"
+    ng_auth_off "$real" "$NG_AUTH_OFF" || sv_warn "auth-off не применён"
+    sv_note_change "auth_basic off для ${NG_AUTH_OFF} в ${real}"
+  fi
 
   if ! nginx -t >/dev/null 2>&1; then
-    sv_err "nginx -t не прошёл - откатываю файл"
-    cp -a "${BACKUP_DIR}/files$(printf '%s' "$real" | sed 's|^/|/|')" "$real" 2>/dev/null || true
-    sv_die "откат выполнен по бэкапу, смотри ${BACKUP_DIR}"
+    sv_err "nginx -t не прошёл - откатываю"
+    local bak
+    bak="$(find "${SYSADMIN_BACKUP_ROOT}/${SCRIPT_NAME}" -mindepth 3 -maxdepth 3 -name "$(basename "$real")" 2>/dev/null | sort | tail -1)"
+    if [ -n "$bak" ]; then
+      cp -a "$bak" "$real"
+      sv_warn "файл восстановлен из ${bak}"
+    fi
+    sv_die "правка отменена"
   fi
+
   sv_systemctl reload nginx
   sleep 1
 
   after="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "https://${name}/" 2>/dev/null || true)"
   sv_kv "код после" "${after:-нет ответа}"
-  if [ "$before" != "000" ] && [ -n "$before" ] && [ "$after" != "$before" ]; then
-    sv_err "код ответа изменился (${before} → ${after}) - откатываю"
-    cp -a "${BACKUP_DIR}/files$(printf '%s' "$real" | sed 's|^/|/|')" "$real" 2>/dev/null || true
-    nginx -t >/dev/null 2>&1 && sv_systemctl reload nginx
-    sv_die "правка отменена, конфиг возвращён"
+
+  expect="$before"
+  if [ "$NG_AUTH" -eq 1 ]; then
+    expect="401"
+  fi
+  if [ -n "$before" ] && [ "$after" != "$expect" ]; then
+    sv_err "ожидали ${expect}, получили ${after} - откатываю"
+    local bak
+    bak="$(find "${SYSADMIN_BACKUP_ROOT}/${SCRIPT_NAME}" -mindepth 3 -maxdepth 3 -name "$(basename "$real")" 2>/dev/null | sort | tail -1)"
+    if [ -n "$bak" ]; then
+      cp -a "$bak" "$real"
+      nginx -t >/dev/null 2>&1 && sv_systemctl reload nginx
+      sv_warn "откат выполнен из ${bak}"
+    fi
+    sv_die "правка отменена"
   fi
 
-  sv_ok "TLS-блок применён: hsts=${hsts}, ocsp=${ocsp}"
-  sv_head "что добавлено"
-  printf '%s\n' "$block" | sed 's/^/  /'
+  sv_ok "применено: tls=${NG_DO_TLS}, auth=${NG_AUTH}, auth-off=${NG_AUTH_OFF:-нет}"
+  if [ "$NG_AUTH" -eq 1 ]; then
+    if [ -n "$NG_AUTH_OFF" ]; then
+      local p
+      for p in ${NG_AUTH_OFF//,/ }; do
+        local code
+        code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "https://${name}${p}" 2>/dev/null || true)"
+        if [ "$code" = "401" ]; then
+          sv_err "${p} отдаёт 401 - basic auth туда всё-таки пролез"
+        else
+          sv_ok "${p} без пароля → ${code} (не 401, значит открыт)"
+        fi
+      done
+    fi
+  fi
   sv_finish
 }
 
@@ -257,6 +401,11 @@ MODE="report"
 NG_NAME=""
 NG_HSTS="31536000"
 NG_OCSP=1
+NG_DO_TLS=1
+NG_AUTH=0
+NG_USER=""
+NG_PASS=""
+NG_AUTH_OFF=""
 while [ "$#" -gt 0 ]; do
   case "${1:-}" in
     --report) MODE="report"; shift ;;
@@ -264,6 +413,11 @@ while [ "$#" -gt 0 ]; do
     --server-name) NG_NAME="${2:?нужно имя vhost}"; shift 2 ;;
     --hsts-max-age) NG_HSTS="${2:?нужно число}"; shift 2 ;;
     --no-ocsp) NG_OCSP=0; shift ;;
+    --no-tls) NG_DO_TLS=0; shift ;;
+    --basic-auth) NG_AUTH=1; shift ;;
+    --user) NG_USER="${2:?нужен логин}"; shift 2 ;;
+    --password) NG_PASS="${2:?нужен пароль}"; shift 2 ;;
+    --auth-off) NG_AUTH_OFF="${2:?нужны пути через запятую}"; shift 2 ;;
     --rollback=*) exec "${SELF_DIR}/../lib/rollback.sh" --script "$SCRIPT_NAME" --ts "${1#--rollback=}" --yes ;;
     --rollback) exec "${SELF_DIR}/../lib/rollback.sh" --script "$SCRIPT_NAME" --yes ;;
     -h | --help) usage; exit 0 ;;
