@@ -418,6 +418,55 @@ sb_ensure_sagernet_repo() {
   sv_ensure_line "$SB_APTLIST" "$line"
 }
 
+# LimitNOFILE: поднимаем до 65535, но никогда не понижаем пакетное значение.
+sb_nofile_remove() {
+  local drop="$1"
+  [ -f "$drop" ] || return 0
+  sv_log "убираю свой drop-in: он понижал бы лимит"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    sv_log "  [dry-run] удалил бы ${drop}"
+    return 0
+  fi
+  sv_backup_file "$drop"
+  rm -f "$drop"
+  sv_note_change "удалён лимитирующий drop-in ${drop}"
+}
+
+sb_nofile_setup() {
+  local unit_file="/lib/systemd/system/${SB_SERVICE}.service" unit_limit="" target="65535" drop tmp
+  drop="/etc/systemd/system/${SB_SERVICE}.service.d/override.conf"
+  [ -f "$unit_file" ] || unit_file="/usr/lib/systemd/system/${SB_SERVICE}.service"
+  if [ -f "$unit_file" ]; then
+    unit_limit="$(awk -F= '/^LimitNOFILE=/{ gsub(/[ \t]/, "", $2); print $2; exit }' "$unit_file")"
+  fi
+
+  case "$unit_limit" in
+    infinity)
+      sv_ok "юнит уже даёт LimitNOFILE=infinity - drop-in не нужен"
+      sb_nofile_remove "$drop"
+      return 0
+      ;;
+    "")
+      sv_debug "в юните LimitNOFILE не задан, ставим ${target}"
+      ;;
+    *[!0-9]*)
+      sv_warn "непонятное LimitNOFILE='${unit_limit}' в юните, ставлю ${target}"
+      ;;
+    *)
+      if [ "$unit_limit" -ge 65535 ]; then
+        sv_ok "юнит уже даёт LimitNOFILE=${unit_limit} - drop-in не нужен"
+        sb_nofile_remove "$drop"
+        return 0
+      fi
+      ;;
+  esac
+
+  tmp="$(mktemp "${TMPDIR:-/tmp}/sbox-unit.XXXXXX")"
+  printf '[Service]\nLimitNOFILE=%s\n' "$target" >"$tmp"
+  sv_write_file "$drop" "$tmp" 0644
+  rm -f "$tmp"
+}
+
 sb_cmd_install() {
   local pin="" with_nginx=0 p
   while [ "$#" -gt 0 ]; do
@@ -435,11 +484,7 @@ sb_cmd_install() {
         exit 0
         ;;
       *)
-        if sv_common_flag "$1"; then
-          shift
-        else
-          sv_die "неизвестный флаг: $1"
-        fi
+        if sv_common_flag "$1"; then shift; else sv_die "неизвестный флаг: $1"; fi
         ;;
     esac
   done
@@ -478,11 +523,7 @@ sb_cmd_install() {
     sv_run env DEBIAN_FRONTEND=noninteractive apt-get install -y sing-box
   fi
 
-  local tmp
-  tmp="$(mktemp "${TMPDIR:-/tmp}/sbox-unit.XXXXXX")"
-  printf '[Service]\nLimitNOFILE=65535\n' >"$tmp"
-  sv_write_file "/etc/systemd/system/${SB_SERVICE}.service.d/override.conf" "$tmp" 0644
-  rm -f "$tmp"
+  sb_nofile_setup
 
   sv_systemctl daemon-reload
   sv_systemctl enable "$SB_SERVICE"
