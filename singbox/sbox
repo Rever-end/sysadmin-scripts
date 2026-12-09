@@ -57,6 +57,8 @@ SB_FP="chrome"
 SB_EXIT_NAME=""
 SB_WG_INTERFACE=""
 SB_DETECTED_CONF=0
+SB_VLESS=0
+SB_INBOUND_TYPE=""
 
 SB_STATE_VARS="SB_ROLE SB_TRANSPORT SB_PORT SB_SNI SB_UUID SB_REALITY_PRIVATE SB_REALITY_PUBLIC SB_SHORT_ID SB_WS_PATH SB_WS_LISTEN SB_WS_PORT SB_DOMAIN SB_EMAIL SB_FP SB_EXIT_NAME SB_WG_INTERFACE"
 
@@ -218,56 +220,61 @@ _sb_set() {
 
 sb_detect() {
   SB_DETECTED_CONF=0
+  SB_VLESS=0
+  SB_INBOUND_TYPE=""
   [ -f "$SB_CONFIG" ] || return 0
   SB_DETECTED_CONF=1
   sb_require_jq
 
-  local j="$SB_CONFIG" v t n_in n_out
-  # первый vless-inbound описывает вход этого узла
-  n_in="$(jq '[.inbounds[]? | select(.type == "vless")] | length' "$j")"
-  if [ "$n_in" -gt 0 ]; then
-    v="$(jq -r '[.inbounds[]? | select(.type == "vless")][0].listen_port // empty' "$j")"
-    _sb_set SB_PORT "$v"
-    v="$(jq -r '[.inbounds[]? | select(.type == "vless")][0].users[0].uuid // empty' "$j")"
-    _sb_set SB_UUID "$v"
+  local j="$SB_CONFIG" v t n_out
+  SB_INBOUND_TYPE="$(jq -r '.inbounds[0].type // empty' "$j")"
+  v="$(jq -r '.inbounds[0].listen_port // empty' "$j")"
+  _sb_set SB_PORT "$v"
 
-    t="$(jq -r '[.inbounds[]? | select(.type == "vless")][0].transport.type // "tcp"' "$j")"
+  if [ "$SB_INBOUND_TYPE" = "vless" ]; then
+    SB_VLESS=1
+    v="$(jq -r '.inbounds[0].users[0].uuid // empty' "$j")"
+    _sb_set SB_UUID "$v"
+    t="$(jq -r '.inbounds[0].transport.type // "tcp"' "$j")"
     if [ "$t" = "ws" ]; then
       SB_TRANSPORT="ws"
-      v="$(jq -r '[.inbounds[]? | select(.type == "vless")][0].transport.path // empty' "$j")"
+      v="$(jq -r '.inbounds[0].transport.path // empty' "$j")"
       _sb_set SB_WS_PATH "$v"
-      v="$(jq -r '[.inbounds[]? | select(.type == "vless")][0].listen // empty' "$j")"
+      v="$(jq -r '.inbounds[0].listen // empty' "$j")"
       _sb_set SB_WS_LISTEN "$v"
-      v="$(jq -r '[.inbounds[]? | select(.type == "vless")][0].tls.server_name // empty' "$j")"
+      v="$(jq -r '.inbounds[0].tls.server_name // empty' "$j")"
       _sb_set SB_DOMAIN "$v"
     else
       SB_TRANSPORT="reality"
-      v="$(jq -r '[.inbounds[]? | select(.type == "vless")][0].tls.server_name // empty' "$j")"
+      v="$(jq -r '.inbounds[0].tls.server_name // empty' "$j")"
       _sb_set SB_SNI "$v"
-      v="$(jq -r '[.inbounds[]? | select(.type == "vless")][0].tls.reality.private_key // empty' "$j")"
+      v="$(jq -r '.inbounds[0].tls.reality.private_key // empty' "$j")"
       _sb_set SB_REALITY_PRIVATE "$v"
-      v="$(jq -r '[.inbounds[]? | select(.type == "vless")][0].tls.reality.short_id[0] // empty' "$j")"
+      v="$(jq -r '.inbounds[0].tls.reality.short_id[0] // empty' "$j")"
       _sb_set SB_SHORT_ID "$v"
     fi
   fi
 
-  # наличие vless-outbound означает, что узел куда-то ходит, т.е. это посредник
   n_out="$(jq '[.outbounds[]? | select(.type == "vless")] | length' "$j")"
-  if [ "$n_out" -gt 0 ]; then
+  if [ "$SB_VLESS" -eq 1 ] && [ "$n_out" -gt 0 ]; then
     SB_ROLE="relay"
     v="$(jq -r '[.outbounds[]? | select(.type == "vless")][0].server // empty' "$j")"
+    EX_HOST="$v"
     if [ -n "$v" ] && [ -f "$SB_EXITS_FILE" ]; then
-      SB_EXIT_NAME="$(awk -F'\t' -v h="$v" '$2 == h { print $1; exit }' "$SB_EXITS_FILE")"
+      SB_EXIT_NAME="$(awk -F'\t' -v h="$v" '$3 == h { print $1; exit }' "$SB_EXITS_FILE")"
     fi
-    if [ -z "$SB_EXIT_NAME" ]; then
-      SB_EXIT_NAME="$v"
-    fi
-  else
+    [ -n "$SB_EXIT_NAME" ] || SB_EXIT_NAME="$v"
+    v="$(jq -r '[.outbounds[]? | select(.type == "vless")][0].server_port // empty' "$j")"
+    _sb_set EX_PORT "$v"
+    v="$(jq -r '[.outbounds[]? | select(.type == "vless")][0].tls.server_name // empty' "$j")"
+    _sb_set EX_SNI "$v"
+  elif [ "$SB_VLESS" -eq 1 ]; then
     SB_ROLE="exit"
+  else
+    SB_ROLE="foreign"
   fi
 
-  # публичный ключ reality в конфиге не хранится: вычисляем из приватного
-  if [ "$SB_TRANSPORT" = "reality" ] && [ -z "$SB_REALITY_PUBLIC" ] && [ -n "$SB_REALITY_PRIVATE" ]; then
+  if [ "$SB_TRANSPORT" = "reality" ] && [ -n "$SB_REALITY_PRIVATE" ] && [ -z "$SB_REALITY_PUBLIC" ]; then
     SB_REALITY_PUBLIC="$(sb_reality_pub_from_priv "$SB_REALITY_PRIVATE" || true)"
     if [ -z "$SB_REALITY_PUBLIC" ]; then
       sv_warn "не смог вычислить публичный Reality-ключ: укажи --public-key для dump"
@@ -278,6 +285,10 @@ sb_detect() {
 # --- вывод ------------------------------------------------------------------
 sb_mask() {
   local s="${1:-}"
+  if [ -z "$s" ]; then
+    printf '—'
+    return 0
+  fi
   if [ "${#s}" -le 12 ]; then
     printf '***'
   else
@@ -321,16 +332,21 @@ sb_report() {
   case "$SB_ROLE" in
     relay) role_word="relay (посредник)" ;;
     exit) role_word="exit (выход)" ;;
+    foreign) role_word="чужой конфиг (не управляется sbox)" ;;
     *) role_word="не настроен" ;;
   esac
 
   if [ "$SB_DETECTED_CONF" -eq 0 ]; then
     proto="не настроен"
   else
+  if [ "$SB_VLESS" -eq 0 ]; then
+    proto="не vless (${SB_INBOUND_TYPE:-?}, порт ${SB_PORT}) - узел не под управлением sbox"
+  else
   case "$SB_TRANSPORT" in
     ws) proto="vless + ws, путь ${SB_WS_PATH}, слушает ${SB_WS_LISTEN}:${SB_WS_PORT}" ;;
     *) proto="vless + reality, sni ${SB_SNI}" ;;
   esac
+  fi
   fi
 
   if [ "$SB_DETECTED_CONF" -eq 1 ]; then
