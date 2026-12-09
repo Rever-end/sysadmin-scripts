@@ -178,6 +178,14 @@ ng_auth_block() {
   printf '    # <<< sysadmin:nginx-auth <<<\n'
 }
 
+ng_fixperms() {
+  [ -f "$NG_HTPASSWD" ] || return 0
+  if getent group www-data >/dev/null 2>&1; then
+    chown root:www-data "$NG_HTPASSWD" 2>/dev/null || true
+  fi
+  chmod 640 "$NG_HTPASSWD" 2>/dev/null || true
+}
+
 # Пользователь добавляется один раз: существующий хэш не перегенерируется.
 ng_htpasswd_set() {
   local user="$1" pass="${2:-}" hash tmp
@@ -186,7 +194,8 @@ ng_htpasswd_set() {
     return 0
   fi
   mkdir -p "$NG_HTDIR"
-  chmod 700 "$NG_HTDIR"
+  chmod 755 "$NG_HTDIR"
+  ng_fixperms
   if [ -f "$NG_HTPASSWD" ] && grep -q "^${user}:" "$NG_HTPASSWD" && [ -z "$pass" ]; then
     sv_ok "пользователь ${user} уже есть в htpasswd, пароль не меняю"
     return 0
@@ -204,6 +213,7 @@ ng_htpasswd_set() {
   printf '%s:%s\n' "$user" "$hash" >>"$tmp"
   sv_backup_file "$NG_HTPASSWD"
   install -m 640 "$tmp" "$NG_HTPASSWD"
+  ng_fixperms
   rm -f "$tmp"
   sv_note_change "htpasswd: пользователь ${user}"
   sv_ok "htpasswd: ${user} добавлен"
@@ -272,6 +282,10 @@ ng_apply() {
     [ -n "$NG_USER" ] || sv_ask NG_USER "логин для basic auth" "admin"
     ng_htpasswd_set "$NG_USER" "$NG_PASS"
     sv_kv "htpasswd" "${NG_HTPASSWD} (${NG_USER})"
+  fi
+
+  if [ "$NG_AUTH" -eq 1 ]; then
+    NG_AUTH_OFF="${NG_AUTH_OFF:+$NG_AUTH_OFF,}/.well-known/acme-challenge/"
   fi
 
   tls=""
