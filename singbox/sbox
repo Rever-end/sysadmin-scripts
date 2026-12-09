@@ -389,10 +389,14 @@ sb_report() {
   fi
 
   if [ "$SB_DETECTED_CONF" -eq 0 ]; then sb_kv "сервис" "нет конфига - не запускался"; else sb_kv "сервис" "${svc}, LimitNOFILE ${limit}"; fi
-  if [ -n "$SB_WG_INTERFACE" ]; then
-    sb_kv "wireguard" "${SB_WG_INTERFACE} (подробнее: sbox wg list)"
+  if sb_wg_have; then
+    if sb_wg_parse 2>/dev/null; then
+      sb_kv "wireguard" "endpoint ${WGP[PEER1_ENDPOINT]} (sbox wg status)"
+    else
+      sb_kv "wireguard" "wg.conf есть, но не разбирается"
+    fi
   else
-    sb_kv "wireguard" "выключен"
+    sb_kv "wireguard" "не настроен"
   fi
 
   printf '\n  как подключиться:  sbox dump\n'
@@ -645,6 +649,15 @@ sb_wg_have() {
 }
 
 # Разбирает wg-quick конфиг в ассоциативный массив WGP.
+sb_wg_key_ok() {
+  local k="$1"
+  [ "${#k}" -eq 44 ] || return 1
+  case "$k" in
+    *[!A-Za-z0-9+/=]*) return 1 ;;
+  esac
+  return 0
+}
+
 sb_wg_parse() {
   local conf="${1:-$SB_WG_CONF}"
   WGP_ERR=""
@@ -698,6 +711,14 @@ sb_wg_parse() {
   fi
   if [ -z "${WGP[PEER1_ALLOWED]:-}" ]; then
     WGP_ERR="пустой AllowedIPs в [Peer] - в туннель ничего не пойдёт"
+    return 1
+  fi
+  if ! sb_wg_key_ok "${WGP[IFACE_PRIV]}"; then
+    WGP_ERR="PrivateKey не похож на ключ WireGuard (нужно 44 символа base64)"
+    return 1
+  fi
+  if ! sb_wg_key_ok "${WGP[PEER1_PUB]}"; then
+    WGP_ERR="PublicKey не похож на ключ WireGuard (нужно 44 символа base64)"
     return 1
   fi
   return 0
