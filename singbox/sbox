@@ -2013,8 +2013,10 @@ sb_cmd_wg() {
         [ -f "$src" ] || sv_die "нет файла ${src}"
         cp -- "$src" "$tmp"
       else
+        if [ -t 0 ]; then
         printf 'вставь конфиг WireGuard целиком ([Interface] и [Peer]).\n' >&2
         printf 'закончить: строка с точкой и Enter, либо Ctrl-D\n\n' >&2
+        fi
         while IFS= read -r line; do
           [ "$line" = "." ] && break
           printf '%s\n' "$line" >>"$tmp"
@@ -2048,6 +2050,10 @@ sb_cmd_wg() {
           fi
           ;;
       esac
+
+      if [ ! -t 0 ] && [ "$ASSUME_YES" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+        sv_die "ввод не с терминала: добавь -y, чтобы применить без подтверждения"
+      fi
 
       if ! sv_confirm "Добавить и применить?"; then
         rm -f "$tmp"
