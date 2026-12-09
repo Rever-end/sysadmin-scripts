@@ -41,7 +41,7 @@ SB_SERVICE="sing-box"
 
 # --- состояние (перекрывается state.env и автоопределением) -----------------
 SB_ROLE=""
-SB_TRANSPORT="reality"
+SB_TRANSPORT="ws"
 SB_PORT="443"
 SB_SNI="www.microsoft.com"
 SB_UUID=""
@@ -757,7 +757,7 @@ sb_preflight_port() {
 }
 
 sb_ask_transport() {
-  local __var="$1" cur="${2:-reality}"
+  local __var="$1" cur="${2:-ws}"
   if sv_is_interactive; then
     sv_ask_choice "$__var" "протокол входа: reality (популярный sni) или ws (свой домен + nginx)" "$cur" reality ws
   else
@@ -804,7 +804,7 @@ sb_cmd_exit() {
     sv_confirm "Пересоздать вход? текущие клиенты отвалятся" || sv_die "отменено пользователем"
   fi
 
-  [ -n "$transport" ] || transport="${SB_TRANSPORT:-reality}"
+  [ -n "$transport" ] || transport="${SB_TRANSPORT:-ws}"
   sb_ask_transport transport "$transport"
   case "$transport" in
     reality | ws) : ;;
@@ -900,7 +900,7 @@ sb_cmd_relay() {
   [ -n "$exit_name" ] || sv_die "не знаю, к какому выходу подключаться: sbox exits add, затем sbox relay --exit NAME"
   sb_read_exit_row "$exit_name" || sv_die "выход '${exit_name}' не найден в ${SB_EXITS_FILE}"
 
-  [ -n "$transport" ] || transport="${SB_TRANSPORT:-reality}"
+  [ -n "$transport" ] || transport="${SB_TRANSPORT:-ws}"
   sb_ask_transport transport "$transport"
 
   SB_ROLE="relay"
@@ -1003,9 +1003,19 @@ sb_nginx_require() {
 }
 
 # with_ssl=0 -> только 80 (для ACME), with_ssl=1 -> 80 redirect + 443 + ws
+sb_nginx_version() {
+  nginx -v 2>&1 | awk -F'/' '{print $2}' | awk -F'-' '{print $1}'
+}
+
+# with_ssl=0 -> только 80 (для ACME), with_ssl=1 -> 80 redirect + 443 + ws.
+# http2: до nginx 1.25.1 - параметром listen, с 1.25.1 - отдельной директивой.
 sb_nginx_write_vhost() {
-  local file="$1" with_ssl="$2" tmp
+  local file="$1" with_ssl="$2" tmp h2_modern=0 nv
   tmp="$(mktemp "${TMPDIR:-/tmp}/sbox-nginx.XXXXXX")"
+  nv="$(sb_nginx_version 2>/dev/null || true)"
+  case "$nv" in
+    1.2[5-9]* | 1.[3-9]* | [2-9]*) h2_modern=1 ;;
+  esac
   {
     printf '# >>> sysadmin:sbox >>>\n'
     printf '# управляется sbox, руками не править: sbox exit --transport ws\n'
@@ -1029,9 +1039,14 @@ sb_nginx_write_vhost() {
 
     if [ "$with_ssl" -eq 1 ]; then
       printf 'server {\n'
-      printf '    listen 443 ssl;\n'
-      printf '    listen [::]:443 ssl;\n'
-      printf '    http2 on;\n'
+      if [ "$h2_modern" -eq 1 ]; then
+        printf '    listen 443 ssl;\n'
+        printf '    listen [::]:443 ssl;\n'
+        printf '    http2 on;\n'
+      else
+        printf '    listen 443 ssl http2;\n'
+        printf '    listen [::]:443 ssl http2;\n'
+      fi
       printf '    server_name %s;\n\n' "$SB_DOMAIN"
       printf '    ssl_certificate     /etc/letsencrypt/live/%s/fullchain.pem;\n' "$SB_DOMAIN"
       printf '    ssl_certificate_key /etc/letsencrypt/live/%s/privkey.pem;\n' "$SB_DOMAIN"
