@@ -151,6 +151,11 @@ _sv_on_exit() {
 }
 
 sv_init() {
+  if [ -n "$LOG_FILE" ] && [ -f "$LOG_FILE" ]; then
+    sv_debug "sv_init: лог уже открыт, продолжаю в $LOG_FILE"
+    return 0
+  fi
+
   SCRIPT_NAME="${1:-$SCRIPT_NAME}"
   LOG_FILE="${SYSADMIN_LOG_DIR}/${SCRIPT_NAME}-${SYSADMIN_TS}.log"
   BACKUP_DIR="${SYSADMIN_BACKUP_ROOT}/${SCRIPT_NAME}/${SYSADMIN_TS}"

@@ -1,11 +1,12 @@
 SHELL := /bin/bash
-SCRIPTS := bootstrap.sh install.sh $(wildcard lib/*.sh fail2ban/*.sh nginx/*.sh wireguard/*.sh backup/*.sh) singbox/sbox
+SCRIPTS := bootstrap.sh install.sh sysadmin.sh $(wildcard lib/*.sh tools/*.sh fail2ban/*.sh nginx/*.sh wireguard/*.sh backup/*.sh) singbox/sbox
 
-.PHONY: help lint fmt check install
+.PHONY: help lint fmt check guard install
 
 help:
 	@echo "make lint   - shellcheck (нужен shellcheck)"
 	@echo "make fmt    - переформатировать shfmt"
+	@echo "make guard  - проверки перед push (синтаксис, IP, секреты)"
 	@echo "make check  - bash -n по всем скриптам"
 	@echo "make install - симлинки в /usr/local/sbin из этого дерева"
 
@@ -20,3 +21,6 @@ check:
 
 install:
 	bash install.sh
+
+guard:
+	bash tools/guard.sh

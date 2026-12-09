@@ -36,6 +36,9 @@ jobs:
         if: steps.files.outputs.list != ''
         run: shellcheck -x -S warning ${{ steps.files.outputs.list }}
 
+      - name: guard
+        run: bash tools/guard.sh
+
       - name: shfmt
         if: steps.files.outputs.list != ''
         run: shfmt -d -i 2 -ci ${{ steps.files.outputs.list }}
