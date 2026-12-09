@@ -82,6 +82,7 @@ sv_detect_os() {
     sv_die "нет /etc/os-release - это не Debian/Ubuntu. Скрипт рассчитан только на них"
   fi
   OS_ID="$(. /etc/os-release && printf '%s' "${ID:-}")"
+  # shellcheck disable=SC2034  # для отчётов, используется в будущих проверках
   OS_VERSION="$(. /etc/os-release && printf '%s' "${VERSION_ID:-}")"
   OS_PRETTY="$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-unknown}")"
   OS_CODENAME="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-}")"
@@ -98,6 +99,7 @@ sv_detect_os() {
   fi
 
   if command -v apt-get >/dev/null 2>&1; then
+    # shellcheck disable=SC2034  # оставлено для будущих скриптов
     PKG_MANAGER=apt
   else
     sv_die "нет apt-get - это не Debian/Ubuntu ($OS_PRETTY)"

@@ -85,6 +85,7 @@ while [ $# -gt 0 ]; do
     --update) MODE="update"; shift ;;
     --uninstall) MODE="uninstall"; shift ;;
     --local) LOCAL=1; shift ;;
+    # shellcheck disable=SC2034  # --force пока только дублирует -y
     --force) FORCE=1; ASSUME_YES=1; shift ;;
     --no-menu) NO_MENU=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
