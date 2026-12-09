@@ -190,7 +190,7 @@ ng_apply() {
   sv_kv "vhost" "$name"
   sv_kv "файл" "$real"
 
-  block="$(ng_marker_block "$hsts" "$ocsp")"
+  block="$(ng_marker_block "$hsts" "$ocsp")"$'\n'
 
   before="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "https://${name}/" 2>/dev/null || true)"
   sv_kv "код до" "${before:-нет ответа}"
