@@ -336,7 +336,12 @@ sv_ask_yn() {
 sv_ask_choice() {
   local __var="$1" __prompt="$2" __default="$3"
   shift 3
-  local options=("$@") i answer=""
+  local options=("$@") i answer="" default_label="$__default"
+  for i in "${!options[@]}"; do
+    if [ "${options[$i]}" = "$__default" ]; then
+      default_label=$((i + 1))
+    fi
+  done
   if ! sv_is_interactive; then
     printf -v "$__var" '%s' "$__default"
     sv_log "  $__prompt -> $__default (неинтерактив)"
@@ -344,16 +349,16 @@ sv_ask_choice() {
   fi
   printf '%s\n' "$__prompt"
   for i in "${!options[@]}"; do
-    printf '  %d) %s\n' "$((i + 1))" "${options[i]}"
+    printf '  %d) %s\n' "$((i + 1))" "${options[$i]}"
   done
   while :; do
-    printf 'выбор [%s]: ' "$__default"
+    printf 'выбор [%s]: ' "$default_label"
     IFS= read -r answer || answer=""
     if [ -z "$answer" ]; then
       answer="$__default"
     fi
     if [[ "$answer" =~ ^[0-9]+$ ]] && [ "$answer" -ge 1 ] && [ "$answer" -le "${#options[@]}" ]; then
-      printf -v "$__var" '%s' "${options[answer - 1]}"
+      printf -v "$__var" '%s' "${options[$((answer - 1))]}"
       return 0
     fi
     for i in "${options[@]}"; do
