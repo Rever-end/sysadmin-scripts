@@ -196,6 +196,7 @@ cat >"$F2B_LOCAL" <<EOF
 # Управляется sysadmin-scripts: fail2ban/install-fail2ban.sh
 [Definition]
 loglevel = INFO
+allowipv6 = auto
 logtarget = /var/log/fail2ban.log
 EOF
 sv_write_file /etc/fail2ban/fail2ban.local "$F2B_LOCAL" 0644
@@ -286,6 +287,7 @@ else
     fi
     sv_systemctl enable fail2ban
     sv_systemctl restart fail2ban
+    _w=0; while [ $_w -lt 20 ]; do fail2ban-client ping >/dev/null 2>&1 && break; sleep 0.5; _w=$((_w + 1)); done
     if systemctl is-active --quiet fail2ban; then
       sv_ok "fail2ban активен"
       fail2ban-client status 2>&1 | tail -5 || true
