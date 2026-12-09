@@ -148,22 +148,121 @@ ng_report() {
   sv_log "ничего не изменено - это только отчёт"
 }
 
+# --- блок TLS в маркерных границах ------------------------------------------
+ng_marker_block() {
+  local hsts="$1" ocsp="$2"
+  printf '    # >>> sysadmin:nginx-tls >>>\n'
+  printf '    # управляется sysadmin-nginx, руками не править\n'
+  if [ "$hsts" != "0" ]; then
+    printf '    add_header Strict-Transport-Security "max-age=%s" always;\n' "$hsts"
+  fi
+  if [ "$ocsp" -eq 1 ]; then
+    printf '    ssl_stapling on;\n'
+    printf '    ssl_stapling_verify on;\n'
+    printf '    resolver 1.1.1.1 8.8.8.8 valid=300s ipv6=off;\n'
+    printf '    resolver_timeout 5s;\n'
+  fi
+  printf '    # <<< sysadmin:nginx-tls <<<\n'
+}
+
+ng_apply() {
+  local name="$NG_NAME" hsts="$NG_HSTS" ocsp="$NG_OCSP" file real block before after tmp
+  [ -n "$name" ] || sv_die "нужен --server-name (какой vhost правим)"
+  sv_require_root
+  sv_require_cmd nginx curl
+  sv_init "$SCRIPT_NAME"
+
+  local esc
+  esc="$(printf '%s' "$name" | sed 's/[.[\*^$]/\\&/g')"
+  local -a files=()
+  mapfile -t files < <(grep -lE "^[[:space:]]*server_name[[:space:]]+[^;]*${esc}" /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf 2>/dev/null || true)
+  if [ "${#files[@]}" -eq 0 ]; then
+    sv_die "не нашёл vhost с server_name ${name}"
+  fi
+  file="${files[0]}"
+  if [ "${#files[@]}" -gt 1 ]; then
+    sv_warn "server_name ${name} в нескольких файлах: ${files[*]} - беру первый"
+  fi
+  real="$(readlink -f "$file")"
+  sv_kv "vhost" "$name"
+  sv_kv "файл" "$real"
+
+  block="$(ng_marker_block "$hsts" "$ocsp")"
+
+  before="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "https://${name}/" 2>/dev/null || true)"
+  sv_kv "код до" "${before:-нет ответа}"
+
+  tmp="$(mktemp "${TMPDIR:-/tmp}/nginx-hard.XXXXXX")"
+  NG_BLOCK="$block" awk '
+    BEGIN { ins = 0 }
+    /^[ \t]*# >>> sysadmin:nginx-tls >>>/ { skip = 1; next }
+    skip && /^[ \t]*# <<< sysadmin:nginx-tls <<</ { skip = 0; next }
+    skip { next }
+    { print }
+    !ins && /^[ \t]*listen[ \t]+443/ { printf "%s", ENVIRON["NG_BLOCK"]; ins = 1 }
+  ' "$real" >"$tmp"
+
+  if ! grep -q 'sysadmin:nginx-tls' "$tmp"; then
+    rm -f "$tmp"
+    sv_die "в ${real} не нашёл 'listen 443' - похоже, это не TLS-vhost"
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    sv_head "что изменится в ${real}"
+    diff -u "$real" "$tmp" | sed 's/^/  /' || true
+    rm -f "$tmp"
+    sv_log "  [dry-run] ничего не применено"
+    return 0
+  fi
+
+  sv_backup_file "$real"
+  cat "$tmp" >"$real"
+  rm -f "$tmp"
+  sv_note_change "TLS-блок в ${real} (hsts=${hsts}, ocsp=${ocsp})"
+
+  if ! nginx -t >/dev/null 2>&1; then
+    sv_err "nginx -t не прошёл - откатываю файл"
+    cp -a "${BACKUP_DIR}/files$(printf '%s' "$real" | sed 's|^/|/|')" "$real" 2>/dev/null || true
+    sv_die "откат выполнен по бэкапу, смотри ${BACKUP_DIR}"
+  fi
+  sv_systemctl reload nginx
+  sleep 1
+
+  after="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "https://${name}/" 2>/dev/null || true)"
+  sv_kv "код после" "${after:-нет ответа}"
+  if [ "$before" != "000" ] && [ -n "$before" ] && [ "$after" != "$before" ]; then
+    sv_err "код ответа изменился (${before} → ${after}) - откатываю"
+    cp -a "${BACKUP_DIR}/files$(printf '%s' "$real" | sed 's|^/|/|')" "$real" 2>/dev/null || true
+    nginx -t >/dev/null 2>&1 && sv_systemctl reload nginx
+    sv_die "правка отменена, конфиг возвращён"
+  fi
+
+  sv_ok "TLS-блок применён: hsts=${hsts}, ocsp=${ocsp}"
+  sv_head "что добавлено"
+  printf '%s\n' "$block" | sed 's/^/  /'
+  sv_finish
+}
+
 # --- разбор флагов ----------------------------------------------------------
 MODE="report"
+NG_NAME=""
+NG_HSTS="31536000"
+NG_OCSP=1
 while [ "$#" -gt 0 ]; do
   case "${1:-}" in
     --report) MODE="report"; shift ;;
+    --apply) MODE="apply"; shift ;;
+    --server-name) NG_NAME="${2:?нужно имя vhost}"; shift 2 ;;
+    --hsts-max-age) NG_HSTS="${2:?нужно число}"; shift 2 ;;
+    --no-ocsp) NG_OCSP=0; shift ;;
     -h | --help) usage; exit 0 ;;
-    --dry-run | --no-dry-run | -y | --yes | --non-interactive | --batch | --interactive | --debug)
-      shift
-      ;;
-    *)
-      sv_die "неизвестный флаг: $1 (пока реализован только --report)"
-      ;;
+    --dry-run | --no-dry-run | -y | --yes | --non-interactive | --batch | --interactive | --debug) shift ;;
+    *) sv_die "неизвестный флаг: $1 (см. --help)" ;;
   esac
 done
 
 case "$MODE" in
   report) ng_report ;;
+  apply) ng_apply ;;
   *) sv_die "режим ${MODE} не реализован" ;;
 esac
