@@ -178,18 +178,17 @@ ng_auth_block() {
   printf '    # <<< sysadmin:nginx-auth <<<\n'
 }
 
-# Пользователь добавляется один раз; существующий хэш не перегенерируется,
-# иначе пароль менялся бы при каждом запуске.
+# Пользователь добавляется один раз: существующий хэш не перегенерируется.
 ng_htpasswd_set() {
   local user="$1" pass="${2:-}" hash tmp
-  mkdir -p "$NG_HTDIR"
-  chmod 700 "$NG_HTDIR"
-  if [ -f "$NG_HTPASSWD" ] && grep -q "^${user}:" "$NG_HTPASSWD" && [ -z "$pass" ]; then
-    sv_ok "пользователь ${user} уже есть в htpasswd, пароль не меняю"
   if [ "$DRY_RUN" -eq 1 ]; then
     sv_log "  [dry-run] htpasswd: добавил бы пользователя ${user}"
     return 0
   fi
+  mkdir -p "$NG_HTDIR"
+  chmod 700 "$NG_HTDIR"
+  if [ -f "$NG_HTPASSWD" ] && grep -q "^${user}:" "$NG_HTPASSWD" && [ -z "$pass" ]; then
+    sv_ok "пользователь ${user} уже есть в htpasswd, пароль не меняю"
     return 0
   fi
   if [ -z "$pass" ]; then
@@ -210,11 +209,10 @@ ng_htpasswd_set() {
   sv_ok "htpasswd: ${user} добавлен"
 }
 
-# Вставляет auth_basic off внутрь указанных location-блоков.
+# src -> dst, вставляя auth_basic off внутрь указанных location-блоков.
+# Возвращает 0, если хотя бы одна локация найдена.
 ng_auth_off() {
-  local real="$1" paths="$2" tmp p added=0 missing=""
-  [ -n "$paths" ] || return 0
-  tmp="$(mktemp "${TMPDIR:-/tmp}/nginx-authoff.XXXXXX")"
+  local src="$1" dst="$2" paths="$3"
   NG_PATHS="$paths" awk '
     function wanted(loc,   i, n, arr) {
       n = split(ENVIRON["NG_PATHS"], arr, ",")
@@ -231,46 +229,30 @@ ng_auth_off() {
       print
       if ($0 ~ /^[ \t]*location[ \t]/) {
         loc = $0
-        sub(/[ \t]*\{.*$/, "", loc)
         sub(/^[ \t]*location[ \t]+/, "", loc)
-        loc = loc "\x27"
-        gsub(/\x27/, "", loc)
+        sub(/[ \t]*\{.*$/, "", loc)
+        gsub(/"/, "", loc)
         if (wanted(loc)) {
           print "        # >>> sysadmin:nginx-auth-off >>>"
           print "        auth_basic off;"
-          print "        # <<< sysadmin:nginx-auth-off <<<"
           print "        proxy_set_header Authorization $http_authorization;"
-          found[loc] = 1
+          print "        # <<< sysadmin:nginx-auth-off <<<"
         }
       }
     }
-    END {
-      n = split(ENVIRON["NG_PATHS"], arr, ",")
-      for (i = 1; i <= n; i++) {
-        gsub(/^[ \t]+|[ \t]+$/, "", arr[i])
-        if (arr[i] != "" && !found[arr[i]]) print "MISSING " arr[i] > "/dev/stderr"
-      }
-    }
-  ' "$real" >"$tmp" 2>/dev/null
-  if ! grep -q 'sysadmin:nginx-auth-off' "$tmp"; then
-    sv_warn "ни одна локация из '${paths}' не найдена - auth_off не добавлен"
-    rm -f "$tmp"
-    return 1
-  fi
-  cat "$tmp" >"$real"
-  rm -f "$tmp"
-  return 0
+  ' "$src" >"$dst"
+  grep -q 'sysadmin:nginx-auth-off' "$dst"
 }
 
 ng_apply() {
-  local name="$NG_NAME" hsts="$NG_HSTS" ocsp="$NG_OCSP" file real tls auth before after tmp expect
+  local name="$NG_NAME" hsts="$NG_HSTS" ocsp="$NG_OCSP" file real tls auth before after tmp tmp2 expect
   [ -n "$name" ] || sv_die "нужен --server-name (какой vhost правим)"
   sv_require_root
   sv_require_cmd nginx curl openssl
   sv_init "$SCRIPT_NAME"
 
   if [ "$NG_DO_TLS" -eq 0 ] && [ "$NG_AUTH" -eq 0 ]; then
-    sv_die "нечего делать: нужно --basic-auth (и/или не отключать --no-tls)"
+    sv_die "нечего делать: нужно --basic-auth (или не отключать TLS)"
   fi
 
   local esc
@@ -321,6 +303,17 @@ ng_apply() {
     sv_die "в ${real} нет 'listen 443' - это не TLS-vhost"
   fi
 
+  if [ -n "$NG_AUTH_OFF" ]; then
+    tmp2="$(mktemp "${TMPDIR:-/tmp}/nginx-off.XXXXXX")"
+    if ng_auth_off "$tmp" "$tmp2" "$NG_AUTH_OFF"; then
+      mv "$tmp2" "$tmp"
+      sv_kv "auth off" "$NG_AUTH_OFF"
+    else
+      rm -f "$tmp2"
+      sv_warn "локации '${NG_AUTH_OFF}' не найдены - auth_basic off не добавлен"
+    fi
+  fi
+
   if [ "$DRY_RUN" -eq 1 ]; then
     sv_head "что изменится в ${real}"
     diff -u "$real" "$tmp" | sed 's/^/  /' || true
@@ -331,18 +324,12 @@ ng_apply() {
 
   if cmp -s "$tmp" "$real"; then
     rm -f "$tmp"
-    sv_ok "серверный блок уже в нужном состоянии - правок нет"
+    sv_ok "конфиг уже в нужном состоянии - правок нет"
   else
     sv_backup_file "$real"
     cat "$tmp" >"$real"
     rm -f "$tmp"
-    sv_note_change "server-блок в ${real} (tls=${NG_DO_TLS}, auth=${NG_AUTH})"
-  fi
-
-  if [ -n "$NG_AUTH_OFF" ]; then
-    sv_backup_file "$real"
-    ng_auth_off "$real" "$NG_AUTH_OFF" || sv_warn "auth-off не применён"
-    sv_note_change "auth_basic off для ${NG_AUTH_OFF} в ${real}"
+    sv_note_change "vhost ${name}: tls=${NG_DO_TLS} auth=${NG_AUTH} off=${NG_AUTH_OFF:-нет}"
   fi
 
   if ! nginx -t >/dev/null 2>&1; then
@@ -379,19 +366,17 @@ ng_apply() {
   fi
 
   sv_ok "применено: tls=${NG_DO_TLS}, auth=${NG_AUTH}, auth-off=${NG_AUTH_OFF:-нет}"
-  if [ "$NG_AUTH" -eq 1 ]; then
-    if [ -n "$NG_AUTH_OFF" ]; then
-      local p
-      for p in ${NG_AUTH_OFF//,/ }; do
-        local code
-        code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "https://${name}${p}" 2>/dev/null || true)"
-        if [ "$code" = "401" ]; then
-          sv_err "${p} отдаёт 401 - basic auth туда всё-таки пролез"
-        else
-          sv_ok "${p} без пароля → ${code} (не 401, значит открыт)"
-        fi
-      done
-    fi
+
+  if [ -n "$NG_AUTH_OFF" ]; then
+    local p code
+    for p in ${NG_AUTH_OFF//,/ }; do
+      code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "https://${name}${p}" 2>/dev/null || true)"
+      if [ "$code" = "401" ]; then
+        sv_err "${p} отдаёт 401 - basic auth туда всё-таки пролез"
+      else
+        sv_ok "${p} без пароля → ${code} (не 401)"
+      fi
+    done
   fi
   sv_finish
 }
