@@ -166,6 +166,20 @@ sa_nginx() {
   fi
 }
 
+sa_backup() {
+  local n
+  if ! command -v sysadmin-backup >/dev/null 2>&1; then
+    printf 'не установлен|dim'
+    return 0
+  fi
+  n="$(find /root/backups/configs -maxdepth 1 -name '*.tar.gz' 2>/dev/null | wc -l)"
+  if [ "${n:-0}" -gt 0 ]; then
+    printf 'архивов: %s|ok' "$n"
+  else
+    printf 'готов, снимков нет|warn'
+  fi
+}
+
 sa_diag() {
   sv_head "диагностика"
   printf 'сервисы с ошибками:\n'
@@ -203,27 +217,30 @@ sa_call() {
 
 # --- меню -------------------------------------------------------------------
 sa_menu() {
-  local ch fb fb_kind sb sb_kind wg wg_kind ng ng_kind
+  local ch fb fb_kind sb sb_kind wg wg_kind ng ng_kind bk bk_kind
   while :; do
     fb="$(sa_fail2ban)"
     fb_kind="${fb#*|}"
     fb="${fb%|*}"
+    sb="$(sa_singbox)"
+    sb_kind="${sb#*|}"
+    sb="${sb%|*}"
     wg="$(sa_wireguard)"
     wg_kind="${wg#*|}"
     wg="${wg%|*}"
     ng="$(sa_nginx)"
     ng_kind="${ng#*|}"
     ng="${ng%|*}"
-    sb="$(sa_singbox)"
-    sb_kind="${sb#*|}"
-    sb="${sb%|*}"
+    bk="$(sa_backup)"
+    bk_kind="${bk#*|}"
+    bk="${bk%|*}"
 
     sv_head "что настраиваем"
     sa_line 1 "fail2ban" "защита SSH, recidive, логи" "$fb" "$fb_kind"
     sa_line 2 "туннель" "exit, relay, переключение" "$sb" "$sb_kind"
     sa_line 3 "wireguard" "endpoint в sing-box (sbox wg)" "$wg" "$wg_kind"
     sa_line 4 "nginx" "TLS, HSTS, basic auth" "$ng" "$ng_kind"
-    sa_line 5 "бэкап" "сбор конфигов с узлов" "ещё не написан" "dim"
+    sa_line 5 "бэкап" "снимок конфигов (sysadmin-backup)" "$bk" "$bk_kind"
     sa_line 6 "диагностика" "порты, сервисы, ошибки" "" "dim"
     sa_line 0 "выход" "" "" "dim"
     printf '\nвыбор [0]: '
@@ -237,7 +254,7 @@ sa_menu() {
       2) sa_call sbox ;;
       3) sa_call sbox wg ;;
       4) sa_call sysadmin-nginx ;;
-      5) sv_warn "этот скрипт ещё не написан" ;;
+      5) sa_call sysadmin-backup ;;
       6) sa_diag ;;
       0 | q | Q) return 0 ;;
       *) sv_warn "нет такого пункта" ;;

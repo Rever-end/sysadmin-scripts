@@ -138,6 +138,7 @@ bk_write_meta() {
     printf 'sha256:  %s\n' "$(sha256sum "$out" | awk '{print $1}')"
     printf 'restore: tar xzf %s -C /\n' "$(basename "$out")"
   } >"$meta"
+  chmod 600 "$meta"
   printf '%s' "$meta"
 }
 
@@ -148,7 +149,7 @@ bk_tar_local() {
     rel+=("$p")
   done < <(bk_paths_existing)
   [ "${#rel[@]}" -gt 0 ] || sv_die "нечего снимать: ни один путь из списка не существует"
-  tar czf "$out" -C / "${rel[@]}"
+  tar czf "$out" -C / --exclude='*.bak.*' "${rel[@]}"
 }
 
 bk_tar_remote() {
@@ -161,7 +162,7 @@ bk_tar_remote() {
   if ! ssh -o BatchMode=yes -o ConnectTimeout=10 "$target" "test -d /etc" >/dev/null 2>&1; then
     sv_die "нет ssh-доступа к ${target} без пароля (нужен ключ)"
   fi
-  ssh -o BatchMode=yes -o ConnectTimeout=20 "$target" "tar czf - -C / ${rel[*]} 2>/dev/null" >"$out"
+  ssh -o BatchMode=yes -o ConnectTimeout=20 "$target" "tar czf - -C / --exclude='*.bak.*' ${rel[*]} 2>/dev/null" >"$out"
 }
 
 bk_check_archive() {
@@ -174,8 +175,11 @@ bk_check_archive() {
 
 bk_one() {
   local target="$1" label out count
-  label="${target##*@}"
-  label="${label//[^A-Za-z0-9._-]/_}"
+  if [ "$target" = "local" ]; then
+    label="$(hostname -s 2>/dev/null || echo local)"
+  else
+    label="${target##*@}"
+  fi
   out="${BK_DEST}/${label}-$(date +%Y%m%d-%H%M%S).tar.gz"
 
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -192,6 +196,7 @@ bk_one() {
     bk_tar_remote "$target" "$out"
   fi
 
+  chmod 600 "$out"
   if ! count="$(bk_check_archive "$out")"; then
     rm -f "$out"
     sv_err "архив пустой или битый: ${target}"
@@ -261,4 +266,3 @@ sv_head "готово"
 sv_kv "каталог" "$BK_DEST"
 sv_kv "архивов" "$(find "$BK_DEST" -maxdepth 1 -name '*.tar.gz' 2>/dev/null | wc -l | tr -d ' ')"
 printf '\n  восстановить: tar xzf <архив> -C /  (и перезапустить сервисы)\n\n'
-sv_finish
