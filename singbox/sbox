@@ -1476,7 +1476,11 @@ sb_cmd_switch() {
   sb_state_load
   sb_detect
 
-  [ -f "$SB_EXITS_FILE" ] || sv_die "каталога выходов нет: ${SB_EXITS_FILE}. Сначала sbox exits add или sbox exits paste"
+  if [ ! -f "$SB_EXITS_FILE" ]; then
+    sv_warn "каталога выходов нет: ${SB_EXITS_FILE}"
+    sv_log "сначала на exit-узле возьми профиль, потом здесь: sbox exits add --paste"
+    return 0
+  fi
   if [ -z "$exit_name" ] && sv_is_interactive; then
     sb_cmd_exits list
     sv_ask exit_name "какой выход включить" "${SB_EXIT_NAME:-}"
@@ -2064,10 +2068,12 @@ sb_wizard() {
     local role
     sv_ask_choice role "что это за узел?" "exit" \
       "exit - сюда подключаются клиенты" \
-      "relay - сам ходит на выход (посредник)"
+      "relay - сам ходит на выход (посредник)" \
+      "ничего не делать"
     case "$role" in
       exit*) sb_cmd_exit ;;
       relay*) sb_cmd_relay ;;
+      *) return 0 ;;
     esac
     return 0
   fi
