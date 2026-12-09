@@ -36,6 +36,8 @@ SB_STATE="${SB_STATE_DIR}/state.env"
 SB_EXITS_FILE="${SB_STATE_DIR}/exits.tsv"
 SB_WG_FILE="${SB_STATE_DIR}/wg.tsv"
 SB_CONFIG="${SB_CONF_DIR}/config.json"
+SB_WG_CONF="${SB_STATE_DIR}/wg.conf"
+SB_WG_TAG="wg-out"
 SB_BIN="sing-box"
 SB_SERVICE="sing-box"
 
@@ -630,25 +632,128 @@ EOF
   fi
 }
 
+# "a b c" -> "\"a\", \"b\", \"c\"" для JSON-массивов
+sb_json_list() {
+  local out="" x
+  for x in $1; do
+    out="${out:+$out, }\"$x\""
+  done
+  printf '%s' "$out"
+}
+
+sb_wg_have() {
+  [ -s "$SB_WG_CONF" ]
+}
+
+# Разбирает wg-quick конфиг в ассоциативный массив WGP.
+sb_wg_parse() {
+  local conf="${1:-$SB_WG_CONF}"
+  [ -s "$conf" ] || return 1
+  unset WGP
+  declare -gA WGP=()
+  local line sect="" key val idx=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"
+    line="$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    [ -z "$line" ] && continue
+    case "$line" in
+      \[*\])
+        sect="$(printf '%s' "$line" | tr -d '[]')"
+        if [ "$sect" = "Peer" ]; then
+          idx=$((idx + 1))
+        fi
+        continue
+        ;;
+    esac
+    key="$(printf '%s' "${line%%=*}" | sed 's/[[:space:]]*$//')"
+    val="$(printf '%s' "${line#*=}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    case "${sect}:${key}" in
+      Interface:PrivateKey) WGP[IFACE_PRIV]="$val" ;;
+      Interface:Address) WGP[IFACE_ADDR]="${WGP[IFACE_ADDR]:+${WGP[IFACE_ADDR]} }$(printf '%s' "$val" | tr ',' ' ')" ;;
+      Interface:MTU) WGP[IFACE_MTU]="$val" ;;
+      Peer:PublicKey) WGP["PEER${idx}_PUB"]="$val" ;;
+      Peer:PresharedKey) WGP["PEER${idx}_PSK"]="$val" ;;
+      Peer:AllowedIPs) WGP["PEER${idx}_ALLOWED"]="$(printf '%s' "$val" | tr ',' ' ')" ;;
+      Peer:Endpoint) WGP["PEER${idx}_ENDPOINT"]="$val" ;;
+      *) : ;;
+    esac
+  done <"$conf"
+  WGP[COUNT]="$idx"
+  [ -n "${WGP[IFACE_PRIV]:-}" ] || return 1
+  [ -n "${WGP[PEER1_PUB]:-}" ] || return 1
+  [ -n "${WGP[PEER1_ENDPOINT]:-}" ] || return 1
+  return 0
+}
+
+# JSON-фрагмент "endpoints" для конфига sing-box.
+sb_render_wg() {
+  sb_wg_have || return 0
+  if ! sb_wg_parse; then
+    sv_warn "не разобрал ${SB_WG_CONF} - endpoint не добавляю"
+    return 0
+  fi
+  local host port
+  host="${WGP[PEER1_ENDPOINT]%:*}"
+  port="${WGP[PEER1_ENDPOINT]##*:}"
+  printf '  "endpoints": [\n'
+  printf '    {\n'
+  printf '      "type": "wireguard",\n'
+  printf '      "tag": "%s",\n' "$SB_WG_TAG"
+  printf '      "address": [%s],\n' "$(sb_json_list "${WGP[IFACE_ADDR]}")"
+  printf '      "private_key": "%s",\n' "${WGP[IFACE_PRIV]}"
+  if [ -n "${WGP[IFACE_MTU]:-}" ]; then
+    printf '      "mtu": %s,\n' "${WGP[IFACE_MTU]}"
+  fi
+  printf '      "peers": [\n'
+  printf '        {\n'
+  printf '          "address": "%s",\n' "$host"
+  printf '          "port": %s,\n' "${port:-51820}"
+  printf '          "public_key": "%s",\n' "${WGP[PEER1_PUB]}"
+  if [ -n "${WGP[PEER1_PSK]:-}" ]; then
+    printf '          "pre_shared_key": "%s",\n' "${WGP[PEER1_PSK]}"
+  fi
+  printf '          "allowed_ips": [%s]\n' "$(sb_json_list "${WGP[PEER1_ALLOWED]}")"
+  printf '        }\n'
+  printf '      ]\n'
+  printf '    }\n'
+  printf '  ],\n'
+}
+
+sb_wg_subnets() {
+  sb_wg_have || return 0
+  sb_wg_parse 2>/dev/null || return 0
+  printf '%s' "${WGP[PEER1_ALLOWED]:-}"
+}
+
 sb_render_config() {
-  local out="$1"
+  local out="$1" subnets final
+  subnets="$(sb_wg_subnets)"
+  if [ "$SB_ROLE" = "relay" ]; then
+    final="to-exit"
+  else
+    final="direct"
+  fi
   {
     printf '{\n'
     printf '  "log": { "level": "warn", "timestamp": true },\n'
     printf '  "inbounds": [\n'
     sb_render_inbound
     printf '  ],\n'
+    printf '  "outbounds": [\n'
     if [ "$SB_ROLE" = "relay" ]; then
-      printf '  "outbounds": [\n'
       sb_render_outbound
-      printf '    { "type": "direct", "tag": "direct" }\n'
-      printf '  ],\n'
-      printf '  "route": { "final": "to-exit" }\n'
-    else
-      printf '  "outbounds": [\n'
-      printf '    { "type": "direct", "tag": "direct" }\n'
-      printf '  ]\n'
     fi
+    printf '    { "type": "direct", "tag": "direct" }\n'
+    printf '  ],\n'
+    sb_render_wg
+    printf '  "route": {\n'
+    if [ -n "$subnets" ]; then
+      printf '    "rules": [\n'
+      printf '      { "ip_cidr": [%s], "outbound": "%s" }\n' "$(sb_json_list "$subnets")" "$SB_WG_TAG"
+      printf '    ],\n'
+    fi
+    printf '    "final": "%s"\n' "$final"
+    printf '  }\n'
     printf '}\n'
   } >"$out"
 }
@@ -1831,241 +1936,127 @@ sb_cmd_doctor() {
   return 0
 }
 
-# --- wireguard (ленивый endpoint) -------------------------------------------
-sb_wg_conf_path() {
-  printf '/etc/wireguard/%s.conf' "${SB_WG_INTERFACE:-wg0}"
-}
+# --- wireguard: endpoint внутри sing-box ------------------------------------
+# Вставляется готовый wg.conf (формат wg-quick), из него собирается endpoints[]
+# плюс правило маршрута на AllowedIPs. Системный интерфейс не создаётся.
 
-sb_wg_require() {
-  local need=()
-  dpkg -s wireguard-tools >/dev/null 2>&1 || need+=(wireguard-tools)
-  if [ "${#need[@]}" -gt 0 ]; then
-    sv_log "ставлю: ${need[*]}"
-    sv_run env DEBIAN_FRONTEND=noninteractive apt-get update -qq
-    sv_run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends wireguard-tools
-    sv_note_change "пакет: wireguard-tools"
-  fi
-  sv_require_cmd wg
-}
-
-sb_wg_unit_write() {
-  local unit="/etc/systemd/system/sbox-wg.service" tmp
-  tmp="$(mktemp "${TMPDIR:-/tmp}/sbox-wg.XXXXXX")"
-  {
-    printf '[Unit]\n'
-    printf 'Description=sbox wireguard endpoint (lazy)\n'
-    printf 'After=network-online.target\n'
-    printf 'Wants=network-online.target\n\n'
-    printf '[Service]\n'
-    printf 'Type=oneshot\n'
-    printf 'RemainAfterExit=yes\n'
-    printf 'ExecStart=/usr/bin/wg-quick up %s\n' "${SB_WG_INTERFACE:-wg0}"
-    printf 'ExecStop=/usr/bin/wg-quick down %s\n\n' "${SB_WG_INTERFACE:-wg0}"
-    printf '[Install]\n'
-    printf '# WantedBy не задан намеренно: интерфейс поднимается лениво, не при загрузке\n'
-  } >"$tmp"
-  sv_write_file "$unit" "$tmp" 0644
-  rm -f "$tmp"
-  sv_systemctl daemon-reload
-}
-
-sb_wg_init() {
-  local port="51820" address="10.201.0.1/24" conf priv pub
-  while [ "$#" -gt 0 ]; do
-    case "${1:-}" in
-      --port) port="${2:?}"; shift 2 ;;
-      --address) address="${2:?}"; shift 2 ;;
-      --interface) SB_WG_INTERFACE="${2:?}"; shift 2 ;;
-      *) sv_die "неизвестный флаг для wg init: $1" ;;
-    esac
-  done
-  [ -n "$SB_WG_INTERFACE" ] || SB_WG_INTERFACE="wg0"
-  conf="$(sb_wg_conf_path)"
-
-  sb_wg_require
-  mkdir -p /etc/wireguard
-  chmod 700 /etc/wireguard
-
-  if [ -f "$conf" ]; then
-    sv_ok "конфиг WG уже есть: ${conf}"
-  else
-    priv="$(wg genkey)"
-    pub="$(printf '%s' "$priv" | wg pubkey)"
-    local tmp
-    tmp="$(mktemp "${TMPDIR:-/tmp}/sbox-wgconf.XXXXXX")"
-    {
-      printf '[Interface]\n'
-      printf 'Address = %s\n' "$address"
-      printf 'ListenPort = %s\n' "$port"
-      printf 'PrivateKey = %s\n' "$priv"
-      printf '# публичный ключ сервера: %s\n' "$pub"
-    } >"$tmp"
-    sv_backup_file "$conf"
-    install -m 600 "$tmp" "$conf"
+sb_wg_apply() {
+  sb_state_load
+  sb_detect
+  local tmp
+  tmp="$(mktemp "${TMPDIR:-/tmp}/sbox-cfg.XXXXXX")"
+  sb_render_config "$tmp"
+  if ! sb_apply_config "$tmp"; then
     rm -f "$tmp"
-    printf '%s\n' "$pub" >"${SB_STATE_DIR}/wg-pubkey.txt"
-    chmod 600 "${SB_STATE_DIR}/wg-pubkey.txt"
-    sv_note_change "создан WG-интерфейс ${SB_WG_INTERFACE} (${address}, порт ${port})"
-    sv_ok "ключи WG сгенерированы, публичный: ${pub}"
+    return 1
   fi
-
-  sb_wg_unit_write
-  SB_WG_INTERFACE="${SB_WG_INTERFACE}"
-  sb_state_save
-  sv_ok "юнит sbox-wg создан, при загрузке НЕ стартует (ленивый)"
-  printf '  поднять: sbox wg up\n  добавить пир: sbox wg add --name phone --pubkey <KEY> --allowed-ips 10.201.0.2/32\n\n'
-}
-
-sb_wg_add() {
-  local name="" pubkey="" allowed="" endpoint="" keepalive="25"
-  while [ "$#" -gt 0 ]; do
-    case "${1:-}" in
-      --name) name="${2:?}"; shift 2 ;;
-      --pubkey) pubkey="${2:?}"; shift 2 ;;
-      --allowed-ips) allowed="${2:?}"; shift 2 ;;
-      --endpoint) endpoint="${2:?}"; shift 2 ;;
-      --keepalive) keepalive="${2:?}"; shift 2 ;;
-      *) sv_die "неизвестный флаг для wg add: $1" ;;
-    esac
-  done
-  sb_valid_name "$name" || sv_die "имя пира только [A-Za-z0-9._-]"
-  [ -n "$pubkey" ] || sv_die "нужен --pubkey"
-  [ -n "$allowed" ] || sv_die "нужен --allowed-ips (например 10.201.0.2/32)"
-  local conf
-  conf="$(sb_wg_conf_path)"
-  [ -f "$conf" ] || sv_die "нет ${conf}: сначала sbox wg init"
-  if grep -q "PublicKey = ${pubkey}" "$conf" 2>/dev/null; then
-    sv_ok "пир с таким ключом уже есть"
-    return 0
-  fi
-  if [ "$DRY_RUN" -eq 1 ]; then
-    sv_log "  [dry-run] добавил бы пира ${name} (${allowed})"
-    return 0
-  fi
-  {
-    printf '\n[Peer]\n'
-    printf '# name = %s\n' "$name"
-    printf 'PublicKey = %s\n' "$pubkey"
-    printf 'AllowedIPs = %s\n' "$allowed"
-    if [ -n "$endpoint" ]; then
-      printf 'Endpoint = %s\n' "$endpoint"
-    fi
-    if [ "$keepalive" != "0" ]; then
-      printf 'PersistentKeepalive = %s\n' "$keepalive"
-    fi
-  } >>"$conf"
-  sv_note_change "добавлен WG-пир '${name}' (${allowed})"
-
-  mkdir -p "$SB_STATE_DIR"
-  chmod 700 "$SB_STATE_DIR"
-  [ -f "$SB_WG_FILE" ] || { printf '#name\tpubkey\tallowed_ips\tendpoint\n' >"$SB_WG_FILE"; chmod 600 "$SB_WG_FILE"; }
-  printf '%s\t%s\t%s\t%s\n' "$name" "$pubkey" "$allowed" "$endpoint" >>"$SB_WG_FILE"
-
-  if systemctl is-active --quiet sbox-wg 2>/dev/null; then
-    wg syncconf "$SB_WG_INTERFACE" <(wg-quick strip "$SB_WG_INTERFACE") && sv_ok "пир добавлен на живой интерфейс"
-  else
-    sv_ok "пир записан, интерфейс выключен (поднимется с sbox wg up)"
-  fi
-}
-
-sb_wg_del() {
-  local name="${1:-}" conf
-  [ -n "$name" ] || sv_die "нужно имя пира: sbox wg del NAME"
-  conf="$(sb_wg_conf_path)"
-  [ -f "$conf" ] || sv_die "нет ${conf}"
-  local pubkey
-  pubkey="$(awk -F'\t' -v n="$name" '$1 == n { print $2; exit }' "$SB_WG_FILE" 2>/dev/null || true)"
-  [ -n "$pubkey" ] || sv_die "пир '${name}' не найден в ${SB_WG_FILE}"
-  if [ "$DRY_RUN" -eq 1 ]; then
-    sv_log "  [dry-run] удалил бы пира ${name}"
-    return 0
-  fi
-  awk -v key="$pubkey" '
-    /^\[Peer\]/ { blk = ""; keep = 1; in_peer = 1 }
-    in_peer && /PublicKey = / && index($0, key) { keep = 0 }
-    {
-      if (in_peer) { blk = blk $0 "\n"; if (keep) printf "%s", $0 "\n" }
-      else printf "%s\n", $0
-      if (in_peer && /^$/ ) { in_peer = 0 }
-    }
-    END { if (in_peer && keep) printf "%s", blk }
-  ' "$conf" >"${conf}.new"
-  cat "${conf}.new" >"$conf"
-  rm -f "${conf}.new"
-  awk -F'\t' -v n="$name" '$1 != n' "$SB_WG_FILE" >"${SB_WG_FILE}.new" && cat "${SB_WG_FILE}.new" >"$SB_WG_FILE" && rm -f "${SB_WG_FILE}.new"
-  sv_note_change "удалён WG-пир '${name}'"
-  sv_ok "пир '${name}' удалён"
+  rm -f "$tmp"
+  return 0
 }
 
 sb_cmd_wg() {
   local sub="${1:-status}"
   if [ "$#" -gt 0 ]; then shift; fi
 
-  sb_state_load
-  [ -n "$SB_WG_INTERFACE" ] || SB_WG_INTERFACE="wg0"
-  local conf
-  conf="$(sb_wg_conf_path)"
-
   case "$sub" in
-    list | status)
-      if ! command -v wg >/dev/null 2>&1; then
-        sv_warn "wireguard-tools не установлен (sbox wg init поставит)"
+    status | list)
+      if ! sb_wg_have; then
+        sv_head "wireguard"
+        printf '  не настроен (нет %s)\n' "$SB_WG_CONF"
+        printf '  добавить: sbox wg add  (вставить готовый WG-конфиг)\n\n'
         return 0
       fi
-      if [ ! -f "$conf" ]; then
-        printf '\n  wireguard: не настроен (sbox wg init)\n\n'
+      if ! sb_wg_parse; then
+        sv_err "не смог разобрать ${SB_WG_CONF}"
+        return 1
+      fi
+      sv_head "wireguard"
+      sv_kv "конфиг" "$SB_WG_CONF"
+      sv_kv "endpoint" "${WGP[PEER1_ENDPOINT]}"
+      sv_kv "адрес" "${WGP[IFACE_ADDR]}"
+      sv_kv "в туннель" "${WGP[PEER1_ALLOWED]}"
+      sv_kv "mtu" "${WGP[IFACE_MTU]:-по умолчанию}"
+      sv_kv "приватный" "$(sb_mask "${WGP[IFACE_PRIV]}")"
+      sv_kv "peer" "$(sb_mask "${WGP[PEER1_PUB]}")"
+      printf '\n  убрать: sbox wg del\n\n'
+      ;;
+    add | paste)
+      local src="" tmp line
+      while [ "$#" -gt 0 ]; do
+        case "${1:-}" in
+          --file) src="${2:?}"; shift 2 ;;
+          -h | --help) usage; exit 0 ;;
+          *) if sv_common_flag "$1"; then shift; else sv_die "неизвестный флаг: $1"; fi ;;
+        esac
+      done
+      sv_require_root
+      sv_init "sbox"
+      tmp="$(mktemp "${TMPDIR:-/tmp}/sbox-wg.XXXXXX")"
+      if [ -n "$src" ]; then
+        [ -f "$src" ] || sv_die "нет файла ${src}"
+        cp -- "$src" "$tmp"
+      else
+        printf 'вставь конфиг WireGuard целиком ([Interface] и [Peer]),\n' >&2
+        printf 'в конце поставь строку с одной точкой и нажми Enter:\n\n' >&2
+        while IFS= read -r line; do
+          [ "$line" = "." ] && break
+          printf '%s\n' "$line" >>"$tmp"
+        done
+      fi
+      if ! sb_wg_parse "$tmp"; then
+        rm -f "$tmp"
+        sv_die "не разобрал: нужны [Interface] PrivateKey и Address, [Peer] PublicKey и Endpoint"
+      fi
+      if [ "${WGP[COUNT]:-0}" -gt 1 ]; then
+        sv_warn "в конфиге peer'ов: ${WGP[COUNT]}, беру первый"
+      fi
+      sv_plan \
+        "endpoint:  ${WGP[PEER1_ENDPOINT]}" \
+        "адрес:     ${WGP[IFACE_ADDR]}" \
+        "в туннель: ${WGP[PEER1_ALLOWED]}" \
+        "тег:       ${SB_WG_TAG}"
+      if ! sv_confirm "Добавить и применить?"; then
+        rm -f "$tmp"
+        sv_die "отменено пользователем"
+      fi
+      if [ "$DRY_RUN" -eq 1 ]; then
+        sv_log "  [dry-run] сохранил бы ${SB_WG_CONF} и перегенерировал конфиг"
+        rm -f "$tmp"
         return 0
       fi
-      printf '\n  интерфейс   %s (%s), ListenPort %s\n' \
-        "$SB_WG_INTERFACE" \
-        "$(awk -F' = ' '/^Address/{print $2}' "$conf")" \
-        "$(awk -F' = ' '/^ListenPort/{print $2}' "$conf")"
-      printf '  состояние   %s\n' "$(systemctl is-active sbox-wg 2>/dev/null || echo 'выключен (ленивый)')"
-      printf '  конфиг      %s\n' "$conf"
-      if [ -f "$SB_WG_FILE" ]; then
-        printf '\n  %-12s %-16s %-20s %s\n' NAME PUBKEY ALLOWED-IPS ENDPOINT
-        awk -F'\t' 'NF && $1 !~ /^#/ { printf "  %-12s %-16s %-20s %s\n", $1, substr($2,1,14) "…", $3, $4 }' "$SB_WG_FILE"
+      mkdir -p "$SB_STATE_DIR"
+      chmod 700 "$SB_STATE_DIR"
+      sv_backup_file "$SB_WG_CONF"
+      install -m 600 "$tmp" "$SB_WG_CONF"
+      rm -f "$tmp"
+      sv_note_change "wireguard: добавлен endpoint из wg.conf"
+      if ! sb_wg_apply; then
+        sv_die "конфиг не применён, см. ${LOG_FILE}"
       fi
-      if systemctl is-active --quiet sbox-wg 2>/dev/null; then
-        printf '\n'
-        wg show "$SB_WG_INTERFACE" 2>/dev/null || true
+      sv_ok "wireguard в конфиге sing-box: ${WGP[PEER1_ENDPOINT]}"
+      ;;
+    del | off)
+      sv_require_root
+      sv_init "sbox"
+      if ! sb_wg_have; then
+        sv_ok "wireguard и так не настроен"
+        return 0
       fi
-      printf '\n'
-      ;;
-    up)
-      sv_require_root
-      [ -f "$conf" ] || sv_die "нет ${conf}: сначала sbox wg init"
-      sv_init "sbox"
-      sv_systemctl start sbox-wg
-      sb_state_save
-      sv_ok "WG поднят (после перезагрузки не поднимется сам)"
-      ;;
-    down)
-      sv_require_root
-      sv_init "sbox"
-      sv_systemctl stop sbox-wg
-      sv_ok "WG остановлен"
-      ;;
-    init)
-      sv_require_root
-      sv_init "sbox"
-      sb_wg_init "$@"
-      ;;
-    add)
-      sv_require_root
-      sv_init "sbox"
-      sb_wg_add "$@"
-      ;;
-    del)
-      sv_require_root
-      sv_init "sbox"
-      sb_wg_del "$@"
+      sv_confirm "Убрать WG-endpoint из конфига?" || sv_die "отменено пользователем"
+      sv_backup_file "$SB_WG_CONF"
+      rm -f "$SB_WG_CONF"
+      sv_note_change "wireguard: endpoint убран"
+      if ! sb_wg_apply; then
+        sv_die "конфиг не применён, см. ${LOG_FILE}"
+      fi
+      sv_ok "wireguard убран"
       ;;
     *)
-      sv_die "неизвестная подкоманда wg: ${sub} (init | add | del | up | down | status | list)"
+      sv_die "подкоманды wg: status | add [--file PATH] | del"
       ;;
   esac
 }
+
 
 # --- визард -----------------------------------------------------------------
 sb_wizard() {
@@ -2136,7 +2127,7 @@ sb_wizard() {
         ;;
       6)
         sb_cmd_wg status
-        printf '  команды: sbox wg init | add | del | up | down\n\n'
+        printf '  команды: sbox wg add | status | del\n\n'
         ;;
       7) sb_cmd_doctor ;;
       8) sb_cmd_install ;;
