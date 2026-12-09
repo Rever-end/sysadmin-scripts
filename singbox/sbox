@@ -1110,7 +1110,7 @@ sb_nginx_write_vhost() {
     printf '    }\n'
     if [ "$with_ssl" -eq 1 ]; then
       printf '\n    location / {\n'
-      printf '        return 301 https://\\$host\\$request_uri;\n'
+      printf '        return 301 https://$host$request_uri;\n'
       printf '    }\n'
     else
       printf '\n    location / {\n'
@@ -1132,11 +1132,11 @@ sb_nginx_write_vhost() {
       printf '    location %s {\n' "$SB_WS_PATH"
       printf '        proxy_pass http://%s:%s;\n' "$SB_WS_LISTEN" "$SB_WS_PORT"
       printf '        proxy_http_version 1.1;\n'
-      printf '        proxy_set_header Upgrade \\$http_upgrade;\n'
+      printf '        proxy_set_header Upgrade $http_upgrade;\n'
       printf '        proxy_set_header Connection "upgrade";\n'
-      printf '        proxy_set_header Host \\$host;\n'
-      printf '        proxy_set_header X-Real-IP \\$remote_addr;\n'
-      printf '        proxy_set_header X-Forwarded-For \\$proxy_add_x_forwarded_for;\n'
+      printf '        proxy_set_header Host $host;\n'
+      printf '        proxy_set_header X-Real-IP $remote_addr;\n'
+      printf '        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n'
       printf '        proxy_read_timeout 3600s;\n'
       printf '        proxy_send_timeout 3600s;\n'
       printf '    }\n\n'
@@ -1649,9 +1649,9 @@ sb_cmd_dump() {
     printf 'location %s {\n' "$SB_WS_PATH"
     printf '    proxy_pass http://127.0.0.1:%s;\n' "$SB_WS_PORT"
     printf '    proxy_http_version 1.1;\n'
-    printf '    proxy_set_header Upgrade \\$http_upgrade;\n'
+    printf '    proxy_set_header Upgrade $http_upgrade;\n'
     printf '    proxy_set_header Connection "upgrade";\n'
-    printf '    proxy_set_header Host \\$host;\n'
+    printf '    proxy_set_header Host $host;\n'
     printf '    proxy_read_timeout 3600s;\n'
     printf '}\n'
   fi
