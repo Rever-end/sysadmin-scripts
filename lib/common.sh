@@ -29,6 +29,7 @@ LOG_FILE="${LOG_FILE:-}"
 BACKUP_DIR="${BACKUP_DIR:-}"
 MANIFEST="${MANIFEST:-}"
 CHANGED=()
+SV_LAST_BACKUP=""
 
 # --- вывод ------------------------------------------------------------------
 _sv_ts() { date '+%H:%M:%S'; }
@@ -232,6 +233,7 @@ sv_backup_file() {
     sum="$(sha256sum "$src" | awk '{print $1}')"
   fi
   printf '%s\t%s\t%s\n' "$src" "$dst" "$sum" >>"$MANIFEST"
+  SV_LAST_BACKUP="$dst"
   sv_debug "бэкап: $src -> $dst (+ ${src}.bak.${SYSADMIN_TS})"
 }
 

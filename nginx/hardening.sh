@@ -288,10 +288,9 @@ ng_apply() {
 
   tmp="$(mktemp "${TMPDIR:-/tmp}/nginx-hard.XXXXXX")"
   NG_TLS="$tls" NG_AUTH="$auth" NG_DO_TLS="$NG_DO_TLS" NG_DO_AUTH="$NG_AUTH" awk '
-    BEGIN { do_tls = ENVIRON["NG_DO_TLS"] + 0; do_auth = ENVIRON["NG_DO_AUTH"] + 0 }
-    do_tls && /^[ \t]*# >>> sysadmin:nginx-tls >>>/ { skiptls = 1; next }
+    /^[ \t]*# >>> sysadmin:nginx-tls >>>/ { skiptls = 1; next }
     skiptls && /^[ \t]*# <<< sysadmin:nginx-tls <<</ { skiptls = 0; next }
-    do_auth && /^[ \t]*# >>> sysadmin:nginx-auth >>>/ { skipauth = 1; next }
+    /^[ \t]*# >>> sysadmin:nginx-auth >>>/ { skipauth = 1; next }
     skipauth && /^[ \t]*# <<< sysadmin:nginx-auth <<</ { skipauth = 0; next }
     skiptls || skipauth { next }
     { print }
@@ -335,11 +334,11 @@ ng_apply() {
     sv_err "nginx -t не прошёл - откатываю"
     sv_err "битый конфиг сохранён: ${tmp}"
     sed 's/^/    /' /tmp/nginx-t.err
-    local bak
-    bak="$(find "${SYSADMIN_BACKUP_ROOT}/${SCRIPT_NAME}" -mindepth 3 -maxdepth 3 -name "$(basename "$real")" 2>/dev/null | sort | tail -1)"
-    if [ -n "$bak" ]; then
-      cp -a "$bak" "$real"
-      sv_warn "файл восстановлен из ${bak}"
+    if [ -n "${SV_LAST_BACKUP:-}" ] && [ -f "$SV_LAST_BACKUP" ]; then
+      cp -a "$SV_LAST_BACKUP" "$real"
+      sv_warn "файл восстановлен из ${SV_LAST_BACKUP}"
+    else
+      sv_err "бэкап не найден - файл мог остаться изменённым"
     fi
     sv_die "правка отменена"
   fi
@@ -352,12 +351,11 @@ ng_apply() {
 
   if [ -n "$before" ] && [ "$after" != "$before" ] && [ "$after" != "401" ]; then
     sv_err "ожидали ${expect}, получили ${after} - откатываю"
-    local bak
-    bak="$(find "${SYSADMIN_BACKUP_ROOT}/${SCRIPT_NAME}" -mindepth 3 -maxdepth 3 -name "$(basename "$real")" 2>/dev/null | sort | tail -1)"
-    if [ -n "$bak" ]; then
-      cp -a "$bak" "$real"
-      nginx -t >/dev/null 2>&1 && sv_systemctl reload nginx
-      sv_warn "откат выполнен из ${bak}"
+    if [ -n "${SV_LAST_BACKUP:-}" ] && [ -f "$SV_LAST_BACKUP" ]; then
+      cp -a "$SV_LAST_BACKUP" "$real"
+      sv_warn "файл восстановлен из ${SV_LAST_BACKUP}"
+    else
+      sv_err "бэкап не найден - файл мог остаться изменённым"
     fi
     sv_die "правка отменена"
   fi
