@@ -25,9 +25,11 @@ LOCAL=0
 DRY_RUN=0
 ASSUME_YES=0
 FORCE=0
+NO_MENU=0
 
 # name->path внутри репо
 LINKS=(
+  "sysadmin:sysadmin.sh"
   "sbox:singbox/sbox"
   "sysadmin-fail2ban:fail2ban/install-fail2ban.sh"
   "sysadmin-wireguard:wireguard/setup.sh"
@@ -84,6 +86,7 @@ while [ $# -gt 0 ]; do
     --uninstall) MODE="uninstall"; shift ;;
     --local) LOCAL=1; shift ;;
     --force) FORCE=1; ASSUME_YES=1; shift ;;
+    --no-menu) NO_MENU=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -y | --yes) ASSUME_YES=1; shift ;;
     -h | --help) usage; exit 0 ;;
@@ -214,3 +217,9 @@ case "$MODE" in
     inf "  обновить код:  bootstrap.sh --update"
     ;;
 esac
+
+# после установки в интерактиве открываем меню
+if [ "$MODE" != "uninstall" ] && [ "$NO_MENU" -eq 0 ] && [ "$ASSUME_YES" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] && [ -t 0 ]; then
+  inf "открываю меню (не нужно: --no-menu)"
+  "${BIN_DIR}/sysadmin" || true
+fi
