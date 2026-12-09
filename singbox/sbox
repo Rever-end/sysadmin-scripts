@@ -2066,7 +2066,7 @@ sb_wizard() {
   if [ "$SB_DETECTED_CONF" -eq 0 ]; then
     printf 'sing-box на этом узле не настроен.\n\n'
     local role
-    sv_ask_choice role "что это за узел?" "exit" \
+    sv_ask_choice role "что это за узел?" "exit - сюда подключаются клиенты" \
       "exit - сюда подключаются клиенты" \
       "relay - сам ходит на выход (посредник)" \
       "ничего не делать"
