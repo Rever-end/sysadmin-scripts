@@ -286,7 +286,10 @@ sb_mask() {
 }
 
 sb_kv() {
-  printf '  %-12s %s\n' "$1" "$2"
+  local key="$1" val="$2" pad
+  pad=$((14 - ${#key}))
+  if [ "$pad" -lt 1 ]; then pad=1; fi
+  printf '  %s%*s%s\n' "$key" "$pad" "" "$val"
 }
 
 sb_version() {
@@ -321,10 +324,14 @@ sb_report() {
     *) role_word="не настроен" ;;
   esac
 
+  if [ "$SB_DETECTED_CONF" -eq 0 ]; then
+    proto="не настроен"
+  else
   case "$SB_TRANSPORT" in
     ws) proto="vless + ws, путь ${SB_WS_PATH}, слушает ${SB_WS_LISTEN}:${SB_WS_PORT}" ;;
     *) proto="vless + reality, sni ${SB_SNI}" ;;
   esac
+  fi
 
   if [ "$SB_DETECTED_CONF" -eq 1 ]; then
     conf_mtime="$(date -r "$SB_CONFIG" '+%d.%m %H:%M' 2>/dev/null || echo '?')"
@@ -364,7 +371,7 @@ sb_report() {
     sb_kv "домен" "${SB_DOMAIN:-не задан}"
   fi
 
-  sb_kv "сервис" "${svc}, LimitNOFILE ${limit}"
+  if [ "$SB_DETECTED_CONF" -eq 0 ]; then sb_kv "сервис" "нет конфига - не запускался"; else sb_kv "сервис" "${svc}, LimitNOFILE ${limit}"; fi
   if [ -n "$SB_WG_INTERFACE" ]; then
     sb_kv "wireguard" "${SB_WG_INTERFACE} (подробнее: sbox wg list)"
   else
