@@ -2082,13 +2082,6 @@ sb_wizard() {
     return 0
   fi
 
-  if ! command -v "$SB_BIN" >/dev/null 2>&1; then
-    sv_warn "бинарь sing-box не установлен"
-    if sv_confirm "Поставить sing-box сейчас?"; then
-      sb_cmd_install
-    fi
-    return 0
-  fi
 
   if [ "$SB_DETECTED_CONF" -eq 0 ]; then
     printf 'sing-box на этом узле не настроен.\n\n'
