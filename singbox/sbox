@@ -647,7 +647,8 @@ sb_wg_have() {
 # Разбирает wg-quick конфиг в ассоциативный массив WGP.
 sb_wg_parse() {
   local conf="${1:-$SB_WG_CONF}"
-  [ -s "$conf" ] || return 1
+  WGP_ERR=""
+  [ -s "$conf" ] || { WGP_ERR="файл пуст или не передан"; return 1; }
   unset WGP
   declare -gA WGP=()
   local line sect="" key val idx=0
@@ -678,19 +679,33 @@ sb_wg_parse() {
     esac
   done <"$conf"
   WGP[COUNT]="$idx"
-  [ -n "${WGP[IFACE_PRIV]:-}" ] || return 1
-  [ -n "${WGP[PEER1_PUB]:-}" ] || return 1
-  [ -n "${WGP[PEER1_ENDPOINT]:-}" ] || return 1
+
+  if [ -z "${WGP[IFACE_PRIV]:-}" ]; then
+    WGP_ERR="нет PrivateKey в [Interface]"
+    return 1
+  fi
+  if [ -z "${WGP[IFACE_ADDR]:-}" ]; then
+    WGP_ERR="нет Address в [Interface] (например 10.200.1.56/24)"
+    return 1
+  fi
+  if [ "${idx:-0}" -lt 1 ] || [ -z "${WGP[PEER1_PUB]:-}" ]; then
+    WGP_ERR="нет PublicKey в [Peer]"
+    return 1
+  fi
+  if [ -z "${WGP[PEER1_ENDPOINT]:-}" ]; then
+    WGP_ERR="нет Endpoint в [Peer] (например 203.0.113.7:51821)"
+    return 1
+  fi
+  if [ -z "${WGP[PEER1_ALLOWED]:-}" ]; then
+    WGP_ERR="пустой AllowedIPs в [Peer] - в туннель ничего не пойдёт"
+    return 1
+  fi
   return 0
 }
 
 # JSON-фрагмент "endpoints" для конфига sing-box.
-sb_render_wg() {
-  sb_wg_have || return 0
-  if ! sb_wg_parse; then
-    sv_warn "не разобрал ${SB_WG_CONF} - endpoint не добавляю"
-    return 0
-  fi
+# JSON-фрагмент endpoints[] по уже разобранному WGP (без обращения к файлу).
+sb_render_wg_body() {
   local host port
   host="${WGP[PEER1_ENDPOINT]%:*}"
   port="${WGP[PEER1_ENDPOINT]##*:}"
@@ -716,6 +731,15 @@ sb_render_wg() {
   printf '      ]\n'
   printf '    }\n'
   printf '  ],\n'
+}
+
+sb_render_wg() {
+  sb_wg_have || return 0
+  if ! sb_wg_parse; then
+    sv_warn "не разобрал ${SB_WG_CONF}: ${WGP_ERR}"
+    return 0
+  fi
+  sb_render_wg_body
 }
 
 sb_wg_subnets() {
@@ -1959,7 +1983,7 @@ sb_cmd_wg() {
         return 0
       fi
       if ! sb_wg_parse; then
-        sv_err "не смог разобрать ${SB_WG_CONF}"
+        sv_err "не смог разобрать ${SB_WG_CONF}: ${WGP_ERR}"
         return 1
       fi
       sv_head "wireguard"
@@ -1973,7 +1997,7 @@ sb_cmd_wg() {
       printf '\n  убрать: sbox wg del\n\n'
       ;;
     add | paste)
-      local src="" tmp line
+      local src="" tmp line had_prev=0 prev_wg=""
       while [ "$#" -gt 0 ]; do
         case "${1:-}" in
           --file) src="${2:?}"; shift 2 ;;
@@ -1983,30 +2007,48 @@ sb_cmd_wg() {
       done
       sv_require_root
       sv_init "sbox"
+
       tmp="$(mktemp "${TMPDIR:-/tmp}/sbox-wg.XXXXXX")"
       if [ -n "$src" ]; then
         [ -f "$src" ] || sv_die "нет файла ${src}"
         cp -- "$src" "$tmp"
       else
-        printf 'вставь конфиг WireGuard целиком ([Interface] и [Peer]),\n' >&2
-        printf 'в конце поставь строку с одной точкой и нажми Enter:\n\n' >&2
+        printf 'вставь конфиг WireGuard целиком ([Interface] и [Peer]).\n' >&2
+        printf 'закончить: строка с точкой и Enter, либо Ctrl-D\n\n' >&2
         while IFS= read -r line; do
           [ "$line" = "." ] && break
           printf '%s\n' "$line" >>"$tmp"
         done
       fi
+
       if ! sb_wg_parse "$tmp"; then
         rm -f "$tmp"
-        sv_die "не разобрал: нужны [Interface] PrivateKey и Address, [Peer] PublicKey и Endpoint"
+        sv_die "конфиг не подошёл: ${WGP_ERR}"
       fi
       if [ "${WGP[COUNT]:-0}" -gt 1 ]; then
         sv_warn "в конфиге peer'ов: ${WGP[COUNT]}, беру первый"
       fi
-      sv_plan \
-        "endpoint:  ${WGP[PEER1_ENDPOINT]}" \
-        "адрес:     ${WGP[IFACE_ADDR]}" \
-        "в туннель: ${WGP[PEER1_ALLOWED]}" \
-        "тег:       ${SB_WG_TAG}"
+
+      sv_head "распознал"
+      sv_kv "endpoint" "${WGP[PEER1_ENDPOINT]}"
+      sv_kv "адрес" "${WGP[IFACE_ADDR]}"
+      sv_kv "в туннель" "${WGP[PEER1_ALLOWED]}"
+      sv_kv "mtu" "${WGP[IFACE_MTU]:-по умолчанию}"
+      sv_kv "ключи" "private $(sb_mask "${WGP[IFACE_PRIV]}"), peer $(sb_mask "${WGP[PEER1_PUB]}")"
+
+      sv_head "что уедет в config.json (секреты скрыты)"
+      sb_render_wg_body | sb_redact | sed 's/^/  /'
+
+      case " ${WGP[PEER1_ALLOWED]} " in
+        *" 0.0.0.0/0 "* | *" ::/0 "*)
+          sv_warn "AllowedIPs = 0.0.0.0/0: в туннель пойдёт ВЕСЬ трафик узла, а не только нужные подсети"
+          if ! sv_confirm "Точно так и надо?"; then
+            rm -f "$tmp"
+            sv_die "отменено пользователем"
+          fi
+          ;;
+      esac
+
       if ! sv_confirm "Добавить и применить?"; then
         rm -f "$tmp"
         sv_die "отменено пользователем"
@@ -2016,15 +2058,29 @@ sb_cmd_wg() {
         rm -f "$tmp"
         return 0
       fi
+
       mkdir -p "$SB_STATE_DIR"
       chmod 700 "$SB_STATE_DIR"
+      if [ -f "$SB_WG_CONF" ]; then
+        had_prev=1
+        prev_wg="$(mktemp "${TMPDIR:-/tmp}/sbox-wgprev.XXXXXX")"
+        cp -a -- "$SB_WG_CONF" "$prev_wg"
+      fi
       sv_backup_file "$SB_WG_CONF"
       install -m 600 "$tmp" "$SB_WG_CONF"
       rm -f "$tmp"
-      sv_note_change "wireguard: добавлен endpoint из wg.conf"
+      sv_note_change "wireguard: endpoint ${WGP[PEER1_ENDPOINT]}"
+
       if ! sb_wg_apply; then
-        sv_die "конфиг не применён, см. ${LOG_FILE}"
+        if [ "$had_prev" -eq 1 ]; then
+          cat "$prev_wg" >"$SB_WG_CONF"
+        else
+          rm -f "$SB_WG_CONF"
+        fi
+        rm -f "$prev_wg"
+        sv_die "конфиг не применён, wg.conf возвращён как был, см. ${LOG_FILE}"
       fi
+      rm -f "$prev_wg"
       sv_ok "wireguard в конфиге sing-box: ${WGP[PEER1_ENDPOINT]}"
       ;;
     del | off)
@@ -2034,7 +2090,9 @@ sb_cmd_wg() {
         sv_ok "wireguard и так не настроен"
         return 0
       fi
-      sv_confirm "Убрать WG-endpoint из конфига?" || sv_die "отменено пользователем"
+      if ! sv_confirm "Убрать WG-endpoint из конфига?"; then
+        sv_die "отменено пользователем"
+      fi
       sv_backup_file "$SB_WG_CONF"
       rm -f "$SB_WG_CONF"
       sv_note_change "wireguard: endpoint убран"
