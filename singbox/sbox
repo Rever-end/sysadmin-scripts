@@ -1660,16 +1660,6 @@ sb_cmd_status() {
   sb_state_load
   sb_detect
   sb_report
-    sv_warn "бинарь sing-box не установлен"
-    if sv_confirm "Поставить sing-box сейчас?"; then
-      sb_cmd_install
-    fi
-    return 0
-
-  if [ "$SB_DETECTED_CONF" -eq 0 ]; then
-    return 0
-  fi
-
   local listen
   if [ "$SB_TRANSPORT" = "ws" ]; then
     listen="$(sb_listening "$SB_WS_PORT")"
