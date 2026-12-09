@@ -62,7 +62,7 @@ ng_report() {
   awk '
     function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
 
-    /^# configuration file / { file = $4; next }
+    /^# configuration file / { file = $4; sub(/:$/, "", file); next }
 
     {
       line = $0
@@ -100,7 +100,7 @@ ng_report() {
           loc = ""
         }
         if (in_server && depth == sdepth) {
-          printf "\nvhost %s\n", (srv_name == "" ? "(без server_name)" : srv_name)
+          printf "\nvhost %s  (%s)\n", (srv_name == "" ? "(без server_name)" : srv_name), trim(srv_listen)
           printf "  файл      %s\n", srv_file
           printf "  слушает   %s\n", trim(srv_listen)
           if (srv_cert != "") printf "  сертификат %s\n", srv_cert
@@ -118,6 +118,8 @@ ng_report() {
           v = line; sub(/;.*/, "", v); sub(/^proxy_pass[ \t]+/, "", v); loc_proxy = v
         } else if (line ~ /^auth_basic /) {
           v = line; sub(/;.*/, "", v); sub(/^auth_basic[ \t]+/, "", v); loc_auth = v
+        } else if (line ~ /^root /) {
+          v = line; sub(/;.*/, "", v); sub(/^root[ \t]+/, "", v); loc_proxy = "root " v
         } else if (line ~ /^return /) {
           v = line; sub(/;.*/, "", v); sub(/^return[ \t]+/, "", v); loc_proxy = "return " v
         }
