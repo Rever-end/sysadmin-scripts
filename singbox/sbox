@@ -605,6 +605,7 @@ sb_render_outbound() {
       "tls": {
         "enabled": true,
         "server_name": "${EX_SNI}",
+        "alpn": ["http/1.1"],
         "utls": { "enabled": true, "fingerprint": "${SB_FP}" }
       }
     },
@@ -1120,14 +1121,8 @@ sb_nginx_write_vhost() {
 
     if [ "$with_ssl" -eq 1 ]; then
       printf 'server {\n'
-      if [ "$h2_modern" -eq 1 ]; then
-        printf '    listen 443 ssl;\n'
-        printf '    listen [::]:443 ssl;\n'
-        printf '    http2 on;\n'
-      else
-        printf '    listen 443 ssl http2;\n'
-        printf '    listen [::]:443 ssl http2;\n'
-      fi
+      printf '    listen 443 ssl;\n'
+      printf '    listen [::]:443 ssl;\n'
       printf '    server_name %s;\n\n' "$SB_DOMAIN"
       printf '    ssl_certificate     /etc/letsencrypt/live/%s/fullchain.pem;\n' "$SB_DOMAIN"
       printf '    ssl_certificate_key /etc/letsencrypt/live/%s/privkey.pem;\n' "$SB_DOMAIN"
@@ -1179,8 +1174,8 @@ sb_setup_nginx_ws() {
   vhost="/etc/nginx/sites-available/sbox-${name}.conf"
   cert_dir="/etc/letsencrypt/live/${SB_DOMAIN}"
 
-  sb_nginx_require
   sb_dns_check
+  sb_nginx_require
   sv_run mkdir -p "$SB_WEBROOT"
   sv_run mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
 
@@ -2189,11 +2184,11 @@ sb_cmd_selftest() {
       printf '    { "type": "vless", "tag": "self", "server": "127.0.0.1", "server_port": 443,\n'
       printf '      "uuid": "%s",\n' "$SB_UUID"
       printf '      "transport": { "type": "ws", "path": "%s", "headers": { "Host": "%s" } },\n' "$SB_WS_PATH" "$SB_DOMAIN"
-      printf '      "tls": { "enabled": true, "server_name": "%s", "utls": { "enabled": true, "fingerprint": "%s" } } }\n' "$SB_DOMAIN" "$SB_FP"
+      printf '      "tls": { "enabled": true, "server_name": "%s", "alpn": ["http/1.1"], "utls": { "enabled": true, "fingerprint": "%s" } } }\n' "$SB_DOMAIN" "$SB_FP"
     else
       printf '    { "type": "vless", "tag": "self", "server": "127.0.0.1", "server_port": %s,\n' "$SB_PORT"
       printf '      "uuid": "%s", "flow": "xtls-rprx-vision",\n' "$SB_UUID"
-      printf '      "tls": { "enabled": true, "server_name": "%s", "utls": { "enabled": true, "fingerprint": "%s" },\n' "$SB_SNI" "$SB_FP"
+      printf '      "tls": { "enabled": true, "server_name": "%s", "alpn": ["http/1.1"], "utls": { "enabled": true, "fingerprint": "%s" },\n' "$SB_SNI" "$SB_FP"
       printf '        "reality": { "enabled": true, "public_key": "%s", "short_id": "%s" } } }\n' "$SB_REALITY_PUBLIC" "$SB_SHORT_ID"
     fi
     printf '  ]\n'
