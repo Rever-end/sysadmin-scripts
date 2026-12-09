@@ -1,0 +1,2003 @@
+#!/usr/bin/env bash
+# =============================================================================
+# singbox/sbox - единый CLI над sing-box
+#
+#   sbox                            детект + статус + меню (ничего не меняет)
+#   sbox install [--version V]      поставить sing-box (apt-репо SagerNet)
+#   sbox exit  [--transport reality|ws] [--domain D] [--sni H] [--port N]
+#   sbox relay [--exit NAME] [--transport reality|ws] [--domain D]
+#   sbox switch --exit NAME         сменить активный выход
+#   sbox exits list|add|paste|export|del
+#   sbox dump [--no-secrets]        sing-box JSON + mihomo YAML + vless:// URI
+#   sbox status | doctor
+#   sbox wg up|down|status|list|add|del
+#
+# Принципы: атомарно (check -> backup -> replace -> restart -> откат при провале),
+# без явной команды ничего не меняем, повторный запуск ничего не дублирует.
+# =============================================================================
+set -euo pipefail
+
+SCRIPT_NAME="sbox"
+SELF_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "${SELF_DIR}/../lib/common.sh" ]; then
+  # shellcheck source=lib/common.sh
+  . "${SELF_DIR}/../lib/common.sh"
+elif [ -f /usr/local/lib/sysadmin/common.sh ]; then
+  # shellcheck source=/dev/null
+  . /usr/local/lib/sysadmin/common.sh
+else
+  echo "не найден lib/common.sh" >&2
+  exit 1
+fi
+
+SB_CONF_DIR="/etc/sing-box"
+SB_STATE_DIR="${SB_CONF_DIR}/sbox"
+SB_STATE="${SB_STATE_DIR}/state.env"
+SB_EXITS_FILE="${SB_STATE_DIR}/exits.tsv"
+SB_WG_FILE="${SB_STATE_DIR}/wg.tsv"
+SB_CONFIG="${SB_CONF_DIR}/config.json"
+SB_BIN="sing-box"
+SB_SERVICE="sing-box"
+
+# --- состояние (перекрывается state.env и автоопределением) -----------------
+SB_ROLE=""
+SB_TRANSPORT="reality"
+SB_PORT="443"
+SB_SNI="www.microsoft.com"
+SB_UUID=""
+SB_REALITY_PRIVATE=""
+SB_REALITY_PUBLIC=""
+SB_SHORT_ID=""
+SB_WS_PATH="/ws"
+SB_WS_LISTEN="127.0.0.1"
+SB_WS_PORT="10080"
+SB_DOMAIN=""
+SB_EMAIL=""
+SB_FP="chrome"
+SB_EXIT_NAME=""
+SB_WG_INTERFACE=""
+SB_DETECTED_CONF=0
+
+SB_STATE_VARS="SB_ROLE SB_TRANSPORT SB_PORT SB_SNI SB_UUID SB_REALITY_PRIVATE SB_REALITY_PUBLIC SB_SHORT_ID SB_WS_PATH SB_WS_LISTEN SB_WS_PORT SB_DOMAIN SB_EMAIL SB_FP SB_EXIT_NAME SB_WG_INTERFACE"
+
+usage() {
+  cat <<'EOF'
+sbox - управление sing-box.
+
+  sbox                              детект, статус, меню (read-only)
+  sbox install [--version V]        поставить/обновить sing-box
+  sbox exit  [--transport reality|ws] [--domain D] [--sni H] [--port N]
+  sbox relay [--exit NAME] [--transport reality|ws] [--domain D]
+  sbox switch --exit NAME           переконфигурировать на другой выход
+  sbox exits list|add|paste|export|del
+  sbox dump [--no-secrets]          профиль: sing-box JSON, mihomo YAML, vless://
+  sbox status                       юнит, версия, входы, выход, лимиты
+  sbox doctor                       проверки окружения и конфига
+  sbox wg up|down|status|list|add|del
+  sbox --rollback[=TS]              откатить изменения sbox
+
+Флаги: --host --port --sni --uuid --short-id --private-key --public-key
+       --transport --domain --ws-path --listen --exit --profile --email
+       --version --no-secrets --replace --force
+EOF
+  sv_common_help
+}
+
+cmd="${1:-}"
+if [ "$#" -gt 0 ]; then shift; fi
+
+# --- состояние --------------------------------------------------------------
+sb_state_load() {
+  [ -f "$SB_STATE" ] || return 0
+  # shellcheck disable=SC1090
+  . "$SB_STATE"
+}
+
+sb_state_save() {
+  local v tmp
+  tmp="$(mktemp "${TMPDIR:-/tmp}/sbox-state.XXXXXX")"
+  {
+    printf '# управляется sbox, руками не править\n'
+    for v in $SB_STATE_VARS; do
+      printf '%s="%s"\n' "$v" "${!v}"
+    done
+  } >"$tmp"
+
+  if [ -f "$SB_STATE" ] && cmp -s "$tmp" "$SB_STATE"; then
+    rm -f "$tmp"
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    sv_log "  [dry-run] обновил бы $SB_STATE"
+    rm -f "$tmp"
+    return 0
+  fi
+  mkdir -p "$SB_STATE_DIR"
+  chmod 700 "$SB_STATE_DIR"
+  install -m 600 "$tmp" "$SB_STATE"
+  rm -f "$tmp"
+  sv_note_change "состояние sbox (${SB_STATE})"
+}
+
+# --- генерация секретов -----------------------------------------------------
+sb_gen_uuid() {
+  if command -v "$SB_BIN" >/dev/null 2>&1; then
+    "$SB_BIN" generate uuid
+  elif [ -r /proc/sys/kernel/random/uuid ]; then
+    cat /proc/sys/kernel/random/uuid
+  else
+    sv_die "не могу сгенерировать uuid"
+  fi
+}
+
+sb_gen_short_id() {
+  if command -v "$SB_BIN" >/dev/null 2>&1; then
+    "$SB_BIN" generate rand --hex 8
+  else
+    openssl rand -hex 8
+  fi
+}
+
+sb_gen_reality() {
+  local out
+  sb_require_bin
+  out="$("$SB_BIN" generate reality-keypair)"
+  SB_REALITY_PRIVATE="$(printf '%s\n' "$out" | awk -F': ?' '/PrivateKey/{print $2}')"
+  SB_REALITY_PUBLIC="$(printf '%s\n' "$out" | awk -F': ?' '/PublicKey/{print $2}')"
+  if [ -z "$SB_REALITY_PRIVATE" ] || [ -z "$SB_REALITY_PUBLIC" ]; then
+    sv_die "не удалось сгенерировать reality-ключи"
+  fi
+}
+
+# Публичный Reality-ключ из приватного (X25519). Нужно, когда конфиг на узле
+# чужой: пары ключей под рукой нет, а профиль клиента выдать надо.
+sb_reality_pub_from_priv() {
+  local priv="$1" b64 raw hex der pub_hex pub_raw bin i out
+  command -v openssl >/dev/null 2>&1 || return 1
+
+  b64="$(printf '%s' "$priv" | tr '_-' '/+')"
+  case $((${#b64} % 4)) in
+    2) b64="${b64}==" ;;
+    3) b64="${b64}=" ;;
+  esac
+  raw="$(printf '%s' "$b64" | base64 -d 2>/dev/null | od -An -tx1 -v | tr -d ' \n')"
+  [ "${#raw}" -eq 64 ] || return 1
+
+  hex="302e020100300506032b656e04220420${raw}"
+  der="$(mktemp "${TMPDIR:-/tmp}/sbox-der.XXXXXX")"
+  bin=""
+  i=0
+  while [ "$i" -lt "${#hex}" ]; do
+    bin="${bin}\\x${hex:$i:2}"
+    i=$((i + 2))
+  done
+  printf '%b' "$bin" >"$der" || { rm -f "$der"; return 1; }
+
+  if ! openssl pkey -inform DER -in "$der" -pubout -outform DER -out "${der}.pub" 2>/dev/null; then
+    rm -f "$der" "${der}.pub"
+    return 1
+  fi
+  pub_hex="$(od -An -tx1 -v "${der}.pub" | tr -d ' \n')"
+  rm -f "$der" "${der}.pub"
+  pub_raw="${pub_hex: -64}"
+  [ "${#pub_raw}" -eq 64 ] || return 1
+
+  bin=""
+  i=0
+  while [ "$i" -lt "${#pub_raw}" ]; do
+    bin="${bin}\\x${pub_raw:$i:2}"
+    i=$((i + 2))
+  done
+  out="$(printf '%b' "$bin" | base64 | tr -d '\n' | tr '+/' '-_' | tr -d '=')"
+  printf '%s' "$out"
+}
+
+# --- мелочи -----------------------------------------------------------------
+sb_require_bin() {
+  command -v "$SB_BIN" >/dev/null 2>&1 || sv_die "нет $SB_BIN - сначала: sbox install"
+}
+
+sb_require_jq() {
+  command -v jq >/dev/null 2>&1 || sv_die "нет jq (нужен для разбора конфига): apt-get install -y jq"
+}
+
+sb_redact() {
+  sed -E 's/("?(private_key|public_key|password|uuid)"?[[:space:]]*[:=][[:space:]]*"?)[^",]*/\1***/g; s/(vless:\/\/)[^@]*@/\1***@/g'
+}
+
+# --- детект существующего конфига -------------------------------------------
+# Читает /etc/sing-box/config.json и заполняет состояние фактами с узла.
+# Ничего не пишет. Конфиг считается источником правды для входа и выхода,
+# state.env - для того, чего в конфиге нет (email, каталог выходов).
+_sb_set() {
+  local __var="$1" __val="$2"
+  if [ -n "$__val" ]; then
+    printf -v "$__var" '%s' "$__val"
+  fi
+}
+
+sb_detect() {
+  SB_DETECTED_CONF=0
+  [ -f "$SB_CONFIG" ] || return 0
+  SB_DETECTED_CONF=1
+  sb_require_jq
+
+  local j="$SB_CONFIG" v t n_in n_out
+  # первый vless-inbound описывает вход этого узла
+  n_in="$(jq '[.inbounds[]? | select(.type == "vless")] | length' "$j")"
+  if [ "$n_in" -gt 0 ]; then
+    v="$(jq -r '[.inbounds[]? | select(.type == "vless")][0].listen_port // empty' "$j")"
+    _sb_set SB_PORT "$v"
+    v="$(jq -r '[.inbounds[]? | select(.type == "vless")][0].users[0].uuid // empty' "$j")"
+    _sb_set SB_UUID "$v"
+
+    t="$(jq -r '[.inbounds[]? | select(.type == "vless")][0].transport.type // "tcp"' "$j")"
+    if [ "$t" = "ws" ]; then
+      SB_TRANSPORT="ws"
+      v="$(jq -r '[.inbounds[]? | select(.type == "vless")][0].transport.path // empty' "$j")"
+      _sb_set SB_WS_PATH "$v"
+      v="$(jq -r '[.inbounds[]? | select(.type == "vless")][0].listen // empty' "$j")"
+      _sb_set SB_WS_LISTEN "$v"
+      v="$(jq -r '[.inbounds[]? | select(.type == "vless")][0].tls.server_name // empty' "$j")"
+      _sb_set SB_DOMAIN "$v"
+    else
+      SB_TRANSPORT="reality"
+      v="$(jq -r '[.inbounds[]? | select(.type == "vless")][0].tls.server_name // empty' "$j")"
+      _sb_set SB_SNI "$v"
+      v="$(jq -r '[.inbounds[]? | select(.type == "vless")][0].tls.reality.private_key // empty' "$j")"
+      _sb_set SB_REALITY_PRIVATE "$v"
+      v="$(jq -r '[.inbounds[]? | select(.type == "vless")][0].tls.reality.short_id[0] // empty' "$j")"
+      _sb_set SB_SHORT_ID "$v"
+    fi
+  fi
+
+  # наличие vless-outbound означает, что узел куда-то ходит, т.е. это посредник
+  n_out="$(jq '[.outbounds[]? | select(.type == "vless")] | length' "$j")"
+  if [ "$n_out" -gt 0 ]; then
+    SB_ROLE="relay"
+    v="$(jq -r '[.outbounds[]? | select(.type == "vless")][0].server // empty' "$j")"
+    if [ -n "$v" ] && [ -f "$SB_EXITS_FILE" ]; then
+      SB_EXIT_NAME="$(awk -F'\t' -v h="$v" '$2 == h { print $1; exit }' "$SB_EXITS_FILE")"
+    fi
+    if [ -z "$SB_EXIT_NAME" ]; then
+      SB_EXIT_NAME="$v"
+    fi
+  else
+    SB_ROLE="exit"
+  fi
+
+  # публичный ключ reality в конфиге не хранится: вычисляем из приватного
+  if [ "$SB_TRANSPORT" = "reality" ] && [ -z "$SB_REALITY_PUBLIC" ] && [ -n "$SB_REALITY_PRIVATE" ]; then
+    SB_REALITY_PUBLIC="$(sb_reality_pub_from_priv "$SB_REALITY_PRIVATE" || true)"
+    if [ -z "$SB_REALITY_PUBLIC" ]; then
+      sv_warn "не смог вычислить публичный Reality-ключ: укажи --public-key для dump"
+    fi
+  fi
+}
+
+# --- вывод ------------------------------------------------------------------
+sb_mask() {
+  local s="${1:-}"
+  if [ "${#s}" -le 12 ]; then
+    printf '***'
+  else
+    printf '%s…%s' "${s:0:4}" "${s: -4}"
+  fi
+}
+
+sb_kv() {
+  printf '  %-12s %s\n' "$1" "$2"
+}
+
+sb_version() {
+  if command -v "$SB_BIN" >/dev/null 2>&1; then
+    "$SB_BIN" version 2>/dev/null | awk '/version/{print $3; exit}'
+  else
+    printf 'не установлен'
+  fi
+}
+
+sb_service_state() {
+  local st since
+  if ! command -v systemctl >/dev/null 2>&1; then
+    printf 'systemd нет'
+    return 0
+  fi
+  st="$(systemctl is-active "$SB_SERVICE" 2>/dev/null || true)"
+  [ -n "$st" ] || st="unknown"
+  if [ "$st" = "active" ]; then
+    since="$(systemctl show -p ActiveEnterTimestamp --value "$SB_SERVICE" 2>/dev/null || true)"
+    printf 'active, с %s' "${since:-?}"
+  else
+    printf '%s' "$st"
+  fi
+}
+
+sb_report() {
+  local role_word proto conf_info svc limit conf_mtime exits_count
+  case "$SB_ROLE" in
+    relay) role_word="relay (посредник)" ;;
+    exit) role_word="exit (выход)" ;;
+    *) role_word="не настроен" ;;
+  esac
+
+  case "$SB_TRANSPORT" in
+    ws) proto="vless + ws, путь ${SB_WS_PATH}, слушает ${SB_WS_LISTEN}:${SB_WS_PORT}" ;;
+    *) proto="vless + reality, sni ${SB_SNI}" ;;
+  esac
+
+  if [ "$SB_DETECTED_CONF" -eq 1 ]; then
+    conf_mtime="$(date -r "$SB_CONFIG" '+%d.%m %H:%M' 2>/dev/null || echo '?')"
+    conf_info="${SB_CONFIG} · ${conf_mtime}"
+  else
+    conf_info="нет (${SB_CONFIG})"
+  fi
+
+  svc="$(sb_service_state)"
+  limit="?"
+  if command -v systemctl >/dev/null 2>&1; then
+    limit="$(systemctl show -p LimitNOFILE --value "$SB_SERVICE" 2>/dev/null || echo '?')"
+  fi
+
+  printf '\nsbox %s · %s\n\n' "$(sb_version)" "$conf_info"
+  sb_kv "режим" "$role_word"
+  sb_kv "протокол" "$proto"
+
+  if [ "$SB_DETECTED_CONF" -eq 1 ]; then
+    sb_kv "вход" "порт ${SB_PORT}, uuid $(sb_mask "$SB_UUID")"
+    if [ "$SB_TRANSPORT" = "reality" ]; then
+      sb_kv "секреты" "sid ${SB_SHORT_ID:-?}, pubkey $(sb_mask "$SB_REALITY_PUBLIC")"
+    else
+      sb_kv "tls" "снаружи (nginx), домен ${SB_DOMAIN:-не задан}"
+    fi
+
+    if [ "$SB_ROLE" = "relay" ]; then
+      sb_kv "выход" "${SB_EXIT_NAME:-не определён}"
+      if [ -f "$SB_EXITS_FILE" ]; then
+        exits_count="$(awk 'NF && $1 !~ /^#/' "$SB_EXITS_FILE" | wc -l | tr -d ' ')"
+        sb_kv "каталог" "${exits_count} выход(ов): $(awk -F'\t' 'NF && $1 !~ /^#/{printf "%s ", $1}' "$SB_EXITS_FILE" 2>/dev/null)"
+      else
+        sb_kv "каталог" "нет (${SB_EXITS_FILE})"
+      fi
+    fi
+
+    sb_kv "домен" "${SB_DOMAIN:-не задан}"
+  fi
+
+  sb_kv "сервис" "${svc}, LimitNOFILE ${limit}"
+  if [ -n "$SB_WG_INTERFACE" ]; then
+    sb_kv "wireguard" "${SB_WG_INTERFACE} (подробнее: sbox wg list)"
+  else
+    sb_kv "wireguard" "выключен"
+  fi
+
+  printf '\n  как подключиться:  sbox dump\n'
+  printf '  проверки:          sbox doctor\n\n'
+}
+
+# --- install ----------------------------------------------------------------
+SB_KEYRING="/etc/apt/keyrings/sagernet.asc"
+SB_APTLIST="/etc/apt/sources.list.d/sagernet.list"
+
+sb_ensure_sagernet_repo() {
+  local line
+  if [ ! -f "$SB_KEYRING" ]; then
+    sv_log "добавляю GPG-ключ SagerNet"
+    sv_run_sh "mkdir -p /etc/apt/keyrings && curl -fsSL https://deb.sagernet.org/KEY.gpg -o '${SB_KEYRING}' && chmod 0644 '${SB_KEYRING}'"
+  else
+    sv_debug "ключ уже есть: $SB_KEYRING"
+  fi
+  line="deb [signed-by=${SB_KEYRING}] https://deb.sagernet.org/ * *"
+  sv_ensure_line "$SB_APTLIST" "$line"
+}
+
+sb_cmd_install() {
+  local pin="" with_nginx=0 p
+  while [ "$#" -gt 0 ]; do
+    case "${1:-}" in
+      --version)
+        pin="${2:?нужна версия}"
+        shift 2
+        ;;
+      --with-nginx)
+        with_nginx=1
+        shift
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      *)
+        if sv_common_flag "$1"; then
+          shift
+        else
+          sv_die "неизвестный флаг: $1"
+        fi
+        ;;
+    esac
+  done
+
+  sv_require_root
+  sv_detect_os
+  sv_init "sbox"
+  sv_require_cmd apt-get dpkg
+  sb_state_load
+
+  sb_ensure_sagernet_repo
+  sv_run env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+
+  local need=() pkgs=(jq openssl curl ca-certificates)
+  if [ "$with_nginx" -eq 1 ]; then
+    pkgs+=(nginx certbot python3-certbot-nginx)
+  fi
+  for p in "${pkgs[@]}"; do
+    dpkg -s "$p" >/dev/null 2>&1 || need+=("$p")
+  done
+  if [ "${#need[@]}" -gt 0 ]; then
+    sv_log "ставлю зависимости: ${need[*]}"
+    sv_run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${need[@]}"
+    sv_note_change "пакеты: ${need[*]}"
+  else
+    sv_ok "зависимости на месте: ${pkgs[*]}"
+  fi
+
+  if [ -n "$pin" ]; then
+    sv_log "ставлю sing-box именно ${pin}"
+    if ! sv_run env DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades "sing-box=${pin}"; then
+      sv_die "версия ${pin} недоступна. Есть: $(apt-cache madison sing-box | awk '{print $3}' | tr '\n' ' ')"
+    fi
+    sv_note_change "sing-box=${pin}"
+  else
+    sv_run env DEBIAN_FRONTEND=noninteractive apt-get install -y sing-box
+  fi
+
+  local tmp
+  tmp="$(mktemp "${TMPDIR:-/tmp}/sbox-unit.XXXXXX")"
+  printf '[Service]\nLimitNOFILE=65535\n' >"$tmp"
+  sv_write_file "/etc/systemd/system/${SB_SERVICE}.service.d/override.conf" "$tmp" 0644
+  rm -f "$tmp"
+
+  sv_systemctl daemon-reload
+  sv_systemctl enable "$SB_SERVICE"
+
+  if [ -f "$SB_CONFIG" ]; then
+    sv_systemctl restart "$SB_SERVICE"
+    if [ "$DRY_RUN" -eq 0 ]; then
+      sv_ok "LimitNOFILE фактически: $(systemctl show -p LimitNOFILE --value "$SB_SERVICE" 2>/dev/null || echo '?')"
+    fi
+  else
+    sv_warn "конфига нет - сервис не запускаю (дальше: sbox exit или sbox relay)"
+  fi
+
+  sv_log "версия: $(sb_version)"
+  sv_finish
+}
+
+# --- рендер конфига ---------------------------------------------------------
+EX_NAME=""
+EX_TRANSPORT=""
+EX_HOST=""
+EX_PORT=""
+EX_SNI=""
+EX_UUID=""
+EX_PUB=""
+EX_SID=""
+EX_PATH=""
+
+sb_render_inbound() {
+  if [ "$SB_TRANSPORT" = "ws" ]; then
+    cat <<EOF
+    {
+      "type": "vless",
+      "tag": "in",
+      "listen": "${SB_WS_LISTEN}",
+      "listen_port": ${SB_WS_PORT},
+      "users": [{ "uuid": "${SB_UUID}" }],
+      "transport": {
+        "type": "ws",
+        "path": "${SB_WS_PATH}",
+        "max_early_data": 2048,
+        "early_data_header_name": "Sec-WebSocket-Protocol"
+      }
+    }
+EOF
+  else
+    cat <<EOF
+    {
+      "type": "vless",
+      "tag": "in",
+      "listen": "::",
+      "listen_port": ${SB_PORT},
+      "users": [{ "uuid": "${SB_UUID}", "flow": "xtls-rprx-vision" }],
+      "tls": {
+        "enabled": true,
+        "server_name": "${SB_SNI}",
+        "reality": {
+          "enabled": true,
+          "handshake": { "server": "${SB_SNI}", "server_port": 443 },
+          "private_key": "${SB_REALITY_PRIVATE}",
+          "short_id": ["${SB_SHORT_ID}"]
+        }
+      }
+    }
+EOF
+  fi
+}
+
+sb_render_outbound() {
+  if [ "$EX_TRANSPORT" = "ws" ]; then
+    cat <<EOF
+    {
+      "type": "vless",
+      "tag": "to-exit",
+      "server": "${EX_HOST}",
+      "server_port": ${EX_PORT},
+      "uuid": "${EX_UUID}",
+      "transport": { "type": "ws", "path": "${EX_PATH}", "headers": { "Host": "${EX_SNI}" } },
+      "tls": {
+        "enabled": true,
+        "server_name": "${EX_SNI}",
+        "utls": { "enabled": true, "fingerprint": "${SB_FP}" }
+      }
+    },
+EOF
+  else
+    cat <<EOF
+    {
+      "type": "vless",
+      "tag": "to-exit",
+      "server": "${EX_HOST}",
+      "server_port": ${EX_PORT},
+      "uuid": "${EX_UUID}",
+      "flow": "xtls-rprx-vision",
+      "tls": {
+        "enabled": true,
+        "server_name": "${EX_SNI}",
+        "utls": { "enabled": true, "fingerprint": "${SB_FP}" },
+        "reality": { "enabled": true, "public_key": "${EX_PUB}", "short_id": "${EX_SID}" }
+      }
+    },
+EOF
+  fi
+}
+
+sb_render_config() {
+  local out="$1"
+  {
+    printf '{\n'
+    printf '  "log": { "level": "warn", "timestamp": true },\n'
+    printf '  "inbounds": [\n'
+    sb_render_inbound
+    printf '  ],\n'
+    if [ "$SB_ROLE" = "relay" ]; then
+      printf '  "outbounds": [\n'
+      sb_render_outbound
+      printf '    { "type": "direct", "tag": "direct" }\n'
+      printf '  ],\n'
+      printf '  "route": { "final": "to-exit" }\n'
+    else
+      printf '  "outbounds": [\n'
+      printf '    { "type": "direct", "tag": "direct" }\n'
+      printf '  ]\n'
+    fi
+    printf '}\n'
+  } >"$out"
+}
+
+# --- каталог выходов --------------------------------------------------------
+sb_read_exit_row() {
+  local name="$1" line
+  [ -f "$SB_EXITS_FILE" ] || return 1
+  line="$(awk -F'\t' -v n="$name" '$1 == n { print; exit }' "$SB_EXITS_FILE")"
+  [ -n "$line" ] || return 1
+  EX_NAME="$(printf '%s' "$line" | cut -f1)"
+  EX_TRANSPORT="$(printf '%s' "$line" | cut -f2)"
+  EX_HOST="$(printf '%s' "$line" | cut -f3)"
+  EX_PORT="$(printf '%s' "$line" | cut -f4)"
+  EX_SNI="$(printf '%s' "$line" | cut -f5)"
+  EX_UUID="$(printf '%s' "$line" | cut -f6)"
+  EX_PUB="$(printf '%s' "$line" | cut -f7)"
+  EX_SID="$(printf '%s' "$line" | cut -f8)"
+  EX_PATH="$(printf '%s' "$line" | cut -f9)"
+  [ -n "$EX_PORT" ] || EX_PORT="443"
+  [ -n "$EX_HOST" ] || return 1
+  return 0
+}
+
+# --- атомарное применение ---------------------------------------------------
+# check -> бэкап -> атомарная замена -> рестарт -> health-check -> откат.
+sb_apply_config() {
+  local new="$1" prev had_prev=0
+  sb_require_bin
+  [ -f "$new" ] || sv_die "нет файла конфига: $new"
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    sv_log "  [dry-run] применил бы ${SB_CONFIG} (${SB_ROLE}/${SB_TRANSPORT}):"
+    sv_run_sh "$SB_BIN check -c '$new'"
+    sed 's/^/    /' "$new"
+    return 0
+  fi
+
+  if ! "$SB_BIN" check -c "$new"; then
+    sv_err "sing-box check не прошёл - конфиг НЕ применён, текущий не тронут"
+    return 1
+  fi
+
+  prev="$(mktemp "${TMPDIR:-/tmp}/sbox-prev.XXXXXX")"
+  if [ -f "$SB_CONFIG" ]; then
+    cp -a "$SB_CONFIG" "$prev"
+    had_prev=1
+  fi
+
+  sv_backup_file "$SB_CONFIG"
+  mkdir -p "$SB_CONF_DIR"
+  install -m 0600 "$new" "${SB_CONFIG}.new"
+  mv -f "${SB_CONFIG}.new" "$SB_CONFIG"
+  sv_note_change "config.json: ${SB_ROLE}/${SB_TRANSPORT}, порт ${SB_PORT}"
+
+  systemctl restart "$SB_SERVICE" >/dev/null 2>&1 || true
+  sleep 2
+  if systemctl is-active --quiet "$SB_SERVICE"; then
+    sv_ok "sing-box active, конфиг применён"
+    rm -f "$prev"
+    return 0
+  fi
+
+  sv_err "сервис не поднялся - откатываю конфиг"
+  if [ "$had_prev" -eq 1 ]; then
+    cat "$prev" >"$SB_CONFIG"
+    systemctl restart "$SB_SERVICE" >/dev/null 2>&1 || true
+    if systemctl is-active --quiet "$SB_SERVICE"; then
+      sv_warn "откат успешен: работает прошлый конфиг"
+    else
+      sv_err "прошлый конфиг тоже не поднялся. Смотри: journalctl -u ${SB_SERVICE} -n 50 --no-pager"
+    fi
+  else
+    rm -f "$SB_CONFIG"
+    sv_warn "прошлого конфига не было - удалил нерабочий, сервис остановлен"
+  fi
+  rm -f "$prev"
+  return 1
+}
+
+# --- проверки перед изменениями ---------------------------------------------
+sb_port_owner() {
+  local p="$1"
+  command -v ss >/dev/null 2>&1 || return 0
+  ss -ltnpH 2>/dev/null | awk -v p=":${p}" '$4 ~ p"$" { print $6; exit }'
+}
+
+sb_preflight_port() {
+  local port="$1" owner
+  case "$port" in
+    '' | *[!0-9]*) sv_die "порт должен быть числом, а не '${port}'" ;;
+  esac
+  owner="$(sb_port_owner "$port")"
+  if [ -z "$owner" ]; then
+    sv_ok "порт ${port} свободен"
+    return 0
+  fi
+  case "$owner" in
+    *sing-box*) sv_ok "порт ${port} занят самим sing-box (переконфигурация)" ;;
+    *) sv_die "порт ${port} занят: ${owner}. Освободи или укажи --port" ;;
+  esac
+}
+
+sb_ask_transport() {
+  local __var="$1" cur="${2:-reality}"
+  if sv_is_interactive; then
+    sv_ask_choice "$__var" "протокол входа: reality (популярный sni) или ws (свой домен + nginx)" "$cur" reality ws
+  else
+    printf -v "$__var" '%s' "$cur"
+  fi
+}
+
+sb_ask_domain() {
+  local __var="$1" cur="${2:-}"
+  if sv_is_interactive; then
+    sv_ask "$__var" "домен (A-запись должна указывать на этот узел)" "$cur"
+  else
+    printf -v "$__var" '%s' "$cur"
+  fi
+  [ -n "${!__var}" ] || sv_die "для ws обязателен --domain"
+}
+
+# --- sbox exit --------------------------------------------------------------
+sb_cmd_exit() {
+  local transport="" port="" sni="" domain="" path="" listen_addr="" ws_port="" uuid_arg="" tmp
+  while [ "$#" -gt 0 ]; do
+    case "${1:-}" in
+      --transport) transport="${2:?}"; shift 2 ;;
+      --port) port="${2:?}"; shift 2 ;;
+      --sni) sni="${2:?}"; shift 2 ;;
+      --domain) domain="${2:?}"; shift 2 ;;
+      --ws-path) path="${2:?}"; shift 2 ;;
+      --listen) listen_addr="${2:?}"; shift 2 ;;
+      --ws-port) ws_port="${2:?}"; shift 2 ;;
+      --uuid) uuid_arg="${2:?}"; shift 2 ;;
+      -h | --help) usage; exit 0 ;;
+      *) if sv_common_flag "$1"; then shift; else sv_die "неизвестный флаг: $1"; fi ;;
+    esac
+  done
+
+  sv_require_root
+  sv_detect_os
+  sv_init "sbox"
+  sb_state_load
+  sb_detect
+
+  if [ "$SB_DETECTED_CONF" -eq 1 ]; then
+    sv_warn "на узле уже есть конфиг: ${SB_ROLE}/${SB_TRANSPORT}, порт ${SB_PORT}"
+    sv_confirm "Пересоздать вход? текущие клиенты отвалятся" || sv_die "отменено пользователем"
+  fi
+
+  [ -n "$transport" ] || transport="${SB_TRANSPORT:-reality}"
+  sb_ask_transport transport "$transport"
+  case "$transport" in
+    reality | ws) : ;;
+    *) sv_die "транспорт '${transport}' не поддерживается (reality | ws)" ;;
+  esac
+
+  SB_ROLE="exit"
+  SB_TRANSPORT="$transport"
+  [ -n "$uuid_arg" ] && SB_UUID="$uuid_arg"
+
+  if [ "$SB_TRANSPORT" = "ws" ]; then
+    [ -n "$domain" ] || sb_ask_domain domain "$SB_DOMAIN"
+    SB_DOMAIN="$domain"
+    SB_SNI="$domain"
+    SB_WS_PATH="${path:-$SB_WS_PATH}"
+    SB_WS_LISTEN="${listen_addr:-127.0.0.1}"
+    SB_WS_PORT="${ws_port:-$SB_WS_PORT}"
+    SB_DOMAIN="$domain"
+  else
+    SB_PORT="${port:-$SB_PORT}"
+    if sv_is_interactive && [ -z "$sni" ]; then
+      sv_ask sni "sni для маскировки" "$SB_SNI"
+    fi
+    SB_SNI="${sni:-$SB_SNI}"
+    sb_preflight_port "$SB_PORT"
+  fi
+
+  [ -n "$SB_UUID" ] || SB_UUID="$(sb_gen_uuid)"
+  if [ "$SB_TRANSPORT" = "reality" ]; then
+    if [ -z "$SB_REALITY_PRIVATE" ] || [ -z "$SB_REALITY_PUBLIC" ]; then
+      sb_gen_reality
+      sv_ok "reality-ключи сгенерированы"
+    fi
+    [ -n "$SB_SHORT_ID" ] || SB_SHORT_ID="$(sb_gen_short_id)"
+  fi
+
+  sv_plan \
+    "роль:       exit (выход)" \
+    "протокол:   vless + ${SB_TRANSPORT}" \
+    "вход:       порт ${SB_PORT} $( [ "$SB_TRANSPORT" = ws ] && printf '(через nginx %s%s)' "$SB_DOMAIN" "$SB_WS_PATH" )" \
+    "sni/домен:  ${SB_DOMAIN:-$SB_SNI}" \
+    "uuid:       $(sb_mask "$SB_UUID")"
+  sv_confirm "Применяем?" || sv_die "отменено пользователем"
+
+  if [ "$SB_TRANSPORT" = "ws" ]; then
+    sb_setup_nginx_ws
+  fi
+
+  tmp="$(mktemp "${TMPDIR:-/tmp}/sbox-cfg.XXXXXX")"
+  sb_render_config "$tmp"
+  if ! sb_apply_config "$tmp"; then
+    rm -f "$tmp"
+    sv_die "конфиг не применён, смотри лог: ${LOG_FILE}"
+  fi
+  rm -f "$tmp"
+  sb_state_save
+
+  printf '\n  профиль для relay (вставить там: sbox exits add --paste):\n'
+  printf '  %s\n\n' "$(sb_profile_line)"
+  sv_finish
+}
+
+# --- sbox relay -------------------------------------------------------------
+sb_cmd_relay() {
+  local exit_name="" transport="" port="" sni="" domain="" path="" listen_addr="" ws_port="" tmp
+  while [ "$#" -gt 0 ]; do
+    case "${1:-}" in
+      --exit) exit_name="${2:?}"; shift 2 ;;
+      --transport) transport="${2:?}"; shift 2 ;;
+      --port) port="${2:?}"; shift 2 ;;
+      --sni) sni="${2:?}"; shift 2 ;;
+      --domain) domain="${2:?}"; shift 2 ;;
+      --ws-path) path="${2:?}"; shift 2 ;;
+      --listen) listen_addr="${2:?}"; shift 2 ;;
+      --ws-port) ws_port="${2:?}"; shift 2 ;;
+      -h | --help) usage; exit 0 ;;
+      *) if sv_common_flag "$1"; then shift; else sv_die "неизвестный флаг: $1"; fi ;;
+    esac
+  done
+
+  sv_require_root
+  sv_detect_os
+  sv_init "sbox"
+  sb_state_load
+  sb_detect
+
+  if [ -z "$exit_name" ]; then
+    exit_name="${SB_EXIT_NAME:-}"
+  fi
+  if [ -z "$exit_name" ] && [ -f "$SB_EXITS_FILE" ]; then
+    exit_name="$(awk -F'\t' 'NF && $1 !~ /^#/ { print $1; exit }' "$SB_EXITS_FILE")"
+  fi
+  [ -n "$exit_name" ] || sv_die "не знаю, к какому выходу подключаться: sbox exits add, затем sbox relay --exit NAME"
+  sb_read_exit_row "$exit_name" || sv_die "выход '${exit_name}' не найден в ${SB_EXITS_FILE}"
+
+  [ -n "$transport" ] || transport="${SB_TRANSPORT:-reality}"
+  sb_ask_transport transport "$transport"
+
+  SB_ROLE="relay"
+  SB_TRANSPORT="$transport"
+  SB_EXIT_NAME="$EX_NAME"
+
+  if [ "$SB_TRANSPORT" = "ws" ]; then
+    [ -n "$domain" ] || sb_ask_domain domain "$SB_DOMAIN"
+    SB_DOMAIN="$domain"
+    SB_SNI="$domain"
+    SB_WS_PATH="${path:-$SB_WS_PATH}"
+    SB_WS_LISTEN="${listen_addr:-127.0.0.1}"
+    SB_WS_PORT="${ws_port:-$SB_WS_PORT}"
+  else
+    SB_PORT="${port:-$SB_PORT}"
+    SB_SNI="${sni:-$SB_SNI}"
+    sb_preflight_port "$SB_PORT"
+  fi
+
+  [ -n "$SB_UUID" ] || SB_UUID="$(sb_gen_uuid)"
+  if [ "$SB_TRANSPORT" = "reality" ]; then
+    if [ -z "$SB_REALITY_PRIVATE" ] || [ -z "$SB_REALITY_PUBLIC" ]; then
+      sb_gen_reality
+      sv_ok "reality-ключи для своего входа сгенерированы"
+    fi
+    [ -n "$SB_SHORT_ID" ] || SB_SHORT_ID="$(sb_gen_short_id)"
+  fi
+
+  sv_plan \
+    "роль:       relay (посредник)" \
+    "вход:       vless + ${SB_TRANSPORT}, порт ${SB_PORT}" \
+    "выход:      ${EX_NAME} → ${EX_HOST}:${EX_PORT} (${EX_TRANSPORT})"
+  sv_confirm "Применяем?" || sv_die "отменено пользователем"
+
+  if [ "$SB_TRANSPORT" = "ws" ]; then
+    sb_setup_nginx_ws
+  fi
+
+  tmp="$(mktemp "${TMPDIR:-/tmp}/sbox-cfg.XXXXXX")"
+  sb_render_config "$tmp"
+  if ! sb_apply_config "$tmp"; then
+    rm -f "$tmp"
+    sv_die "конфиг не применён, смотри лог: ${LOG_FILE}"
+  fi
+  rm -f "$tmp"
+  sb_state_save
+
+  printf '\n  профиль для домашних клиентов:\n'
+  printf '  %s\n\n' "$(sb_profile_line)"
+  sv_finish
+}
+
+# --- ws: nginx + сертификат -------------------------------------------------
+SB_WEBROOT="/var/www/certbot"
+
+sb_ext_ip() {
+  local ip=""
+  ip="$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+  if [ -z "$ip" ]; then
+    ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i == "src") print $(i + 1) }')"
+  fi
+  printf '%s' "$ip"
+}
+
+sb_dns_check() {
+  local ips ext
+  ips="$(getent ahostsv4 "$SB_DOMAIN" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ')"
+  if [ -z "$ips" ]; then
+    sv_die "DNS: у ${SB_DOMAIN} нет A-записи. Добавь и подожди TTL"
+  fi
+  ext="$(sb_ext_ip)"
+  if [ -z "$ext" ]; then
+    sv_warn "DNS: не смог определить внешний IP узла, проверку A-записи пропускаю (${SB_DOMAIN} → ${ips})"
+    return 0
+  fi
+  case " $ips " in
+    *" $ext "*)
+      sv_ok "DNS: ${SB_DOMAIN} → ${ips}(внешний IP этого узла ${ext})"
+      ;;
+    *)
+      sv_die "DNS: ${SB_DOMAIN} → ${ips}, а внешний IP узла ${ext}. A-запись указывает не сюда"
+      ;;
+  esac
+}
+
+sb_nginx_require() {
+  local need=() p
+  for p in nginx certbot; do
+    dpkg -s "$p" >/dev/null 2>&1 || need+=("$p")
+  done
+  if [ "${#need[@]}" -gt 0 ]; then
+    sv_log "ставлю: ${need[*]}"
+    sv_run env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    sv_run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx certbot
+    sv_note_change "пакеты: nginx certbot"
+  else
+    sv_ok "nginx и certbot на месте"
+  fi
+  sv_require_cmd curl
+}
+
+# with_ssl=0 -> только 80 (для ACME), with_ssl=1 -> 80 redirect + 443 + ws
+sb_nginx_write_vhost() {
+  local file="$1" with_ssl="$2" tmp
+  tmp="$(mktemp "${TMPDIR:-/tmp}/sbox-nginx.XXXXXX")"
+  {
+    printf '# >>> sysadmin:sbox >>>\n'
+    printf '# управляется sbox, руками не править: sbox exit --transport ws\n'
+    printf 'server {\n'
+    printf '    listen 80;\n'
+    printf '    listen [::]:80;\n'
+    printf '    server_name %s;\n\n' "$SB_DOMAIN"
+    printf '    location /.well-known/acme-challenge/ {\n'
+    printf '        root %s;\n' "$SB_WEBROOT"
+    printf '    }\n'
+    if [ "$with_ssl" -eq 1 ]; then
+      printf '\n    location / {\n'
+      printf '        return 301 https://\\$host\\$request_uri;\n'
+      printf '    }\n'
+    else
+      printf '\n    location / {\n'
+      printf '        return 404;\n'
+      printf '    }\n'
+    fi
+    printf '}\n\n'
+
+    if [ "$with_ssl" -eq 1 ]; then
+      printf 'server {\n'
+      printf '    listen 443 ssl;\n'
+      printf '    listen [::]:443 ssl;\n'
+      printf '    http2 on;\n'
+      printf '    server_name %s;\n\n' "$SB_DOMAIN"
+      printf '    ssl_certificate     /etc/letsencrypt/live/%s/fullchain.pem;\n' "$SB_DOMAIN"
+      printf '    ssl_certificate_key /etc/letsencrypt/live/%s/privkey.pem;\n' "$SB_DOMAIN"
+      printf '    ssl_protocols TLSv1.2 TLSv1.3;\n'
+      printf '    ssl_session_cache shared:SSL:10m;\n'
+      printf '    ssl_session_timeout 1h;\n\n'
+      printf '    location %s {\n' "$SB_WS_PATH"
+      printf '        proxy_pass http://%s:%s;\n' "$SB_WS_LISTEN" "$SB_WS_PORT"
+      printf '        proxy_http_version 1.1;\n'
+      printf '        proxy_set_header Upgrade \\$http_upgrade;\n'
+      printf '        proxy_set_header Connection "upgrade";\n'
+      printf '        proxy_set_header Host \\$host;\n'
+      printf '        proxy_set_header X-Real-IP \\$remote_addr;\n'
+      printf '        proxy_set_header X-Forwarded-For \\$proxy_add_x_forwarded_for;\n'
+      printf '        proxy_read_timeout 3600s;\n'
+      printf '        proxy_send_timeout 3600s;\n'
+      printf '    }\n\n'
+      printf '    location /.well-known/acme-challenge/ {\n'
+      printf '        root %s;\n' "$SB_WEBROOT"
+      printf '    }\n\n'
+      printf '    location / {\n'
+      printf '        return 404;\n'
+      printf '    }\n'
+      printf '}\n'
+    fi
+    printf '# <<< sysadmin:sbox <<<\n'
+  } >"$tmp"
+
+  sv_write_file "$file" "$tmp" 0644
+  rm -f "$tmp"
+}
+
+sb_nginx_activate() {
+  local vhost="$1" link="/etc/nginx/sites-enabled/$(basename "$1")"
+  if [ ! -L "$link" ]; then
+    sv_run ln -sfn "$vhost" "$link"
+    sv_note_change "включён сайт nginx: ${link}"
+  fi
+  if ! sv_run nginx -t; then
+    sv_die "nginx -t не прошёл. Файл: ${vhost}. Ничего не перезагружаю"
+  fi
+  sv_systemctl reload nginx
+}
+
+sb_setup_nginx_ws() {
+  local name vhost cert_dir have_cert=0 changes_before code email_args=()
+
+  name="$(printf '%s' "$SB_DOMAIN" | tr -c 'a-zA-Z0-9.-' '_')"
+  vhost="/etc/nginx/sites-available/sbox-${name}.conf"
+  cert_dir="/etc/letsencrypt/live/${SB_DOMAIN}"
+
+  sb_nginx_require
+  sb_dns_check
+  sv_run mkdir -p "$SB_WEBROOT"
+  sv_run mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
+
+  [ -f "${cert_dir}/fullchain.pem" ] && have_cert=1
+
+  if [ "$have_cert" -eq 0 ]; then
+    sv_log "сертификата нет: поднимаю 80 для ACME"
+    sb_nginx_write_vhost "$vhost" 0
+    sb_nginx_activate "$vhost"
+
+    if [ -n "$SB_EMAIL" ]; then
+      email_args=(--email "$SB_EMAIL" --no-eff-email)
+    else
+      sv_warn "email не задан: сертификат будет без уведомлений об истечении"
+      email_args=(--register-unsafely-without-email)
+    fi
+    sv_run certbot certonly --webroot -w "$SB_WEBROOT" -d "$SB_DOMAIN" \
+      --non-interactive --agree-tos --keep-until-expiring "${email_args[@]}"
+
+    if [ "$DRY_RUN" -eq 0 ] && [ ! -f "${cert_dir}/fullchain.pem" ]; then
+      sv_die "certbot не получил сертификат для ${SB_DOMAIN}. Проверь DNS/порт 80/лимиты LE"
+    fi
+    sv_note_change "сертификат Let's Encrypt для ${SB_DOMAIN}"
+  else
+    sv_ok "сертификат уже есть: ${cert_dir}"
+  fi
+
+  changes_before=${#CHANGED[@]}
+  sb_nginx_write_vhost "$vhost" 1
+  sb_nginx_activate "$vhost"
+
+  if [ "$DRY_RUN" -eq 0 ] && [ -f "${cert_dir}/fullchain.pem" ]; then
+    code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "https://${SB_DOMAIN}/" 2>/dev/null || true)"
+    case "$code" in
+      200 | 404) sv_ok "проба https://${SB_DOMAIN}/ → ${code} (TLS и nginx живы)" ;;
+      *)
+        sv_warn "проба https://${SB_DOMAIN}/ → ${code:-нет ответа}. Смотри nginx -t и логи"
+        ;;
+    esac
+  fi
+  if [ "${#CHANGED[@]}" -eq "$changes_before" ]; then
+    sv_ok "vhost уже в нужном состоянии"
+  fi
+}
+
+# --- каталог выходов --------------------------------------------------------
+sb_exits_ensure_file() {
+  [ -f "$SB_EXITS_FILE" ] && return 0
+  mkdir -p "$SB_STATE_DIR"
+  chmod 700 "$SB_STATE_DIR"
+  printf '#name\ttransport\thost\tport\tsni\tuuid\tpublic_key\tshort_id\tws_path\n' >"$SB_EXITS_FILE"
+  chmod 600 "$SB_EXITS_FILE"
+}
+
+sb_valid_name() {
+  case "${1:-}" in
+    '' | *[!A-Za-z0-9._-]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+sb_cmd_exits() {
+  local sub="${1:-list}" replace=0
+  if [ "$#" -gt 0 ]; then shift; fi
+
+  local name="" tr="reality" host="" port="443" sni="" uuid="" pbk="" sid="" path_ws="" profile=""
+
+  case "$sub" in
+    list)
+      sb_exits_ensure_file
+      printf '%-14s %-10s %-28s %-5s %-20s %-9s %s\n' NAME TRANSPORT HOST PORT SNI FLOW АКТИВЕН
+      awk -F'\t' -v active="$SB_EXIT_NAME" '
+        NF && $1 !~ /^#/ {
+          flow = ($2 == "ws") ? "-" : "vision"
+          mark = ($1 == active) ? "да" : ""
+          printf "%-14s %-10s %-28s %-5s %-20s %-9s %s\n", $1, $2, $3, $4, $5, flow, mark
+        }
+      ' "$SB_EXITS_FILE"
+      printf '\n  добавить: sbox exits add | sbox exits paste\n  сменить:  sbox switch --exit NAME\n\n'
+      return 0
+      ;;
+    export)
+      name="${1:-}"
+      sb_read_exit_row "$name" || sv_die "выход '${name}' не найден"
+      sb_uri_from_row
+      return 0
+      ;;
+    del)
+      name="${1:-}"
+      sb_exits_ensure_file
+      awk -F'\t' -v n="$name" '$1 != n' "$SB_EXITS_FILE" >"${SB_EXITS_FILE}.new"
+      if cmp -s "$SB_EXITS_FILE" "${SB_EXITS_FILE}.new"; then
+        rm -f "${SB_EXITS_FILE}.new"
+        sv_die "выход '${name}' не найден"
+      fi
+      cat "${SB_EXITS_FILE}.new" >"$SB_EXITS_FILE"
+      rm -f "${SB_EXITS_FILE}.new"
+      sv_note_change "удалён выход '${name}'"
+      sv_ok "выход '${name}' удалён"
+      return 0
+      ;;
+    paste | add) : ;;
+    *)
+      sv_die "неизвестная подкоманда exits: ${sub} (list | add | paste | export | del)"
+      ;;
+  esac
+
+  sv_require_root
+  sv_init "sbox"
+
+  if [ "$sub" = "paste" ]; then
+    if [ -t 0 ]; then
+      printf 'вставь профиль sbox://v1?... и нажми Enter:\n> ' >&2
+    fi
+    IFS= read -r profile || true
+    [ -n "$profile" ] || sv_die "пустой ввод"
+    sb_parse_profile "$profile"
+    name="$P_NAME"
+    tr="$P_TR"
+    host="$P_HOST"
+    port="$P_PORT"
+    sni="$P_SNI"
+    uuid="$P_UUID"
+    pbk="$P_PBK"
+    sid="$P_SID"
+    path_ws="$P_PATH"
+  else
+    while [ "$#" -gt 0 ]; do
+      case "${1:-}" in
+        --name) name="${2:?}"; shift 2 ;;
+        --transport) tr="${2:?}"; shift 2 ;;
+        --host) host="${2:?}"; shift 2 ;;
+        --port) port="${2:?}"; shift 2 ;;
+        --sni) sni="${2:?}"; shift 2 ;;
+        --uuid) uuid="${2:?}"; shift 2 ;;
+        --public-key) pbk="${2:?}"; shift 2 ;;
+        --short-id) sid="${2:?}"; shift 2 ;;
+        --ws-path) path_ws="${2:?}"; shift 2 ;;
+        --profile) profile="${2:?}"; shift 2 ;;
+        --replace) replace=1; shift ;;
+        *) if sv_common_flag "$1"; then shift; else sv_die "неизвестный флаг: $1"; fi ;;
+      esac
+    done
+    if [ -n "$profile" ]; then
+      sb_parse_profile "$profile"
+      name="${name:-$P_NAME}"
+      tr="$P_TR"
+      host="$P_HOST"
+      port="$P_PORT"
+      sni="$P_SNI"
+      uuid="$P_UUID"
+      pbk="$P_PBK"
+      sid="$P_SID"
+      path_ws="$P_PATH"
+    fi
+  fi
+
+  sb_valid_name "$name" || sv_die "имя выхода только [A-Za-z0-9._-], а не '${name}'"
+  [ -n "$host" ] || sv_die "нужен --host (или профиль с host)"
+  case "$tr" in
+    reality | ws) : ;;
+    *) sv_die "transport должен быть reality или ws, а не '${tr}'" ;;
+  esac
+  if [ "$tr" = "ws" ]; then
+    [ -n "$path_ws" ] || sv_die "для ws нужен --ws-path"
+    [ -n "$sni" ] || sv_die "для ws нужен --sni (домен)"
+  else
+    [ -n "$pbk" ] || sv_die "для reality нужен --public-key"
+  fi
+
+  sb_exits_ensure_file
+  if awk -F'\t' -v n="$name" '$1 == n { f = 1 } END { exit(f ? 0 : 1) }' "$SB_EXITS_FILE"; then
+    if [ "$replace" -eq 0 ]; then
+      sv_die "выход '${name}' уже есть (--replace чтобы заменить)"
+    fi
+    awk -F'\t' -v n="$name" '$1 != n' "$SB_EXITS_FILE" >"${SB_EXITS_FILE}.new"
+    cat "${SB_EXITS_FILE}.new" >"$SB_EXITS_FILE"
+    rm -f "${SB_EXITS_FILE}.new"
+    sv_note_change "заменён выход '${name}'"
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    sv_log "  [dry-run] добавил бы выход '${name}' (${tr} ${host}:${port})"
+    return 0
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$name" "$tr" "$host" "$port" "$sni" "$uuid" "$pbk" "$sid" "$path_ws" >>"$SB_EXITS_FILE"
+  sv_note_change "добавлен выход '${name}'"
+  sv_ok "выход '${name}' → ${host}:${port} (${tr})"
+  printf '  подключиться: sbox switch --exit %s\n\n' "$name"
+}
+
+# --- профиль sbox://v1 ------------------------------------------------------
+sb_parse_profile() {
+  local s="$1" kv k v
+  P_NAME=""
+  P_TR=""
+  P_HOST=""
+  P_PORT="443"
+  P_SNI=""
+  P_UUID=""
+  P_PBK=""
+  P_SID=""
+  P_PATH=""
+  P_FLOW=""
+  P_FP="chrome"
+  case "$s" in
+    sbox://v1\?*) s="${s#sbox://v1?}" ;;
+    *) sv_die "это не профиль sbox://v1?...: ${s}" ;;
+  esac
+  local IFS='&'
+  for kv in $s; do
+    k="${kv%%=*}"
+    v="${kv#*=}"
+    case "$k" in
+      name) P_NAME="$v" ;;
+      tr) P_TR="$v" ;;
+      host) P_HOST="$v" ;;
+      port) P_PORT="$v" ;;
+      sni) P_SNI="$v" ;;
+      uuid) P_UUID="$v" ;;
+      pbk) P_PBK="$v" ;;
+      sid) P_SID="$v" ;;
+      path) P_PATH="$v" ;;
+      flow) P_FLOW="$v" ;;
+      fp) P_FP="$v" ;;
+      *) : ;;
+    esac
+  done
+  if [ "$P_TR" = "ws" ] && [ -n "$P_FLOW" ]; then
+    sv_die "профиль невалиден: transport=ws несовместим с flow=${P_FLOW}"
+  fi
+}
+
+sb_profile_host() {
+  if [ -n "$SB_DOMAIN" ]; then
+    printf '%s' "$SB_DOMAIN"
+    return 0
+  fi
+  local ip
+  ip="$(sb_ext_ip)"
+  if [ -n "$ip" ]; then
+    printf '%s' "$ip"
+  else
+    sv_die "не знаю адрес этого узла: задай --domain или укажи домен в state.env"
+  fi
+}
+
+sb_profile_line() {
+  local name host port snip line
+  name="${SB_DOMAIN:-}"
+  if [ -z "$name" ]; then
+    name="exit-${SB_PORT}"
+  fi
+  host="$(sb_profile_host)"
+  if [ "$SB_TRANSPORT" = "ws" ]; then
+    port="443"
+    snip="$SB_DOMAIN"
+    line="sbox://v1?name=${name}&host=${host}&port=${port}&tr=ws&path=${SB_WS_PATH}&sni=${snip}&uuid=${SB_UUID}&fp=${SB_FP}"
+  else
+    port="$SB_PORT"
+    snip="$SB_SNI"
+    line="sbox://v1?name=${name}&host=${host}&port=${port}&tr=reality&sni=${snip}&uuid=${SB_UUID}&pbk=${SB_REALITY_PUBLIC}&sid=${SB_SHORT_ID}&flow=xtls-rprx-vision&fp=${SB_FP}"
+  fi
+  printf '%s' "$line"
+}
+
+sb_uri_from_row() {
+  local line
+  if [ "$EX_TRANSPORT" = "ws" ]; then
+    line="sbox://v1?name=${EX_NAME}&host=${EX_HOST}&port=${EX_PORT}&tr=ws&path=${EX_PATH}&sni=${EX_SNI}&uuid=${EX_UUID}&fp=${SB_FP}"
+  else
+    line="sbox://v1?name=${EX_NAME}&host=${EX_HOST}&port=${EX_PORT}&tr=reality&sni=${EX_SNI}&uuid=${EX_UUID}&pbk=${EX_PUB}&sid=${EX_SID}&flow=xtls-rprx-vision&fp=${SB_FP}"
+  fi
+  printf '%s\n' "$line"
+}
+
+# --- проверка выхода перед переключением ------------------------------------
+sb_probe_exit() {
+  local host="$1" port="$2" sni="$3"
+  if ! timeout 5 bash -c "exec 3<>/dev/tcp/${host}/${port}" 2>/dev/null; then
+    printf 'TCP %s:%s недоступен' "$host" "$port"
+    return 1
+  fi
+  if command -v openssl >/dev/null 2>&1; then
+    if ! printf '' | timeout 8 openssl s_client -connect "${host}:${port}" -servername "$sni" -brief >/dev/null 2>&1; then
+      printf 'TLS до %s:%s (sni %s) не поднялся' "$host" "$port" "$sni"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+# --- sbox switch ------------------------------------------------------------
+sb_cmd_switch() {
+  local exit_name="" force=0 tmp err
+  while [ "$#" -gt 0 ]; do
+    case "${1:-}" in
+      --exit) exit_name="${2:?}"; shift 2 ;;
+      --force) force=1; shift ;;
+      -h | --help) usage; exit 0 ;;
+      *) if sv_common_flag "$1"; then shift; else sv_die "неизвестный флаг: $1"; fi ;;
+    esac
+  done
+
+  sv_require_root
+  sv_detect_os
+  sv_init "sbox"
+  sb_state_load
+  sb_detect
+
+  [ -f "$SB_EXITS_FILE" ] || sv_die "каталога выходов нет: ${SB_EXITS_FILE}. Сначала sbox exits add или sbox exits paste"
+  if [ -z "$exit_name" ] && sv_is_interactive; then
+    sb_cmd_exits list
+    sv_ask exit_name "какой выход включить" "${SB_EXIT_NAME:-}"
+  fi
+  [ -n "$exit_name" ] || sv_die "нужен --exit NAME"
+  sb_read_exit_row "$exit_name" || sv_die "выход '${exit_name}' не найден в каталоге"
+
+  sv_log "проверяю выход ${EX_NAME} (${EX_HOST}:${EX_PORT})"
+  if ! err="$(sb_probe_exit "$EX_HOST" "$EX_PORT" "$EX_SNI")"; then
+    if [ "$force" -eq 1 ]; then
+      sv_warn "${err}. Продолжаю из-за --force"
+    else
+      sv_die "${err}. Конфиг не тронут. Если выход временно лежит - добавь --force"
+    fi
+  else
+    sv_ok "выход достижим: ${EX_HOST}:${EX_PORT}"
+  fi
+
+  # вход этого узла не меняем: только выход
+  SB_ROLE="relay"
+  SB_EXIT_NAME="$EX_NAME"
+  [ -n "$SB_UUID" ] || SB_UUID="$(sb_gen_uuid)"
+  if [ "$SB_TRANSPORT" = "reality" ] && [ -z "$SB_REALITY_PRIVATE" ]; then
+    sb_gen_reality
+    [ -n "$SB_SHORT_ID" ] || SB_SHORT_ID="$(sb_gen_short_id)"
+  fi
+
+  sv_plan \
+    "активный выход: ${SB_EXIT_NAME}" \
+    "адрес:          ${EX_HOST}:${EX_PORT} (${EX_TRANSPORT})" \
+    "вход остаётся:  vless + ${SB_TRANSPORT}, порт ${SB_PORT}"
+  sv_confirm "Переключаемся?" || sv_die "отменено пользователем"
+
+  tmp="$(mktemp "${TMPDIR:-/tmp}/sbox-cfg.XXXXXX")"
+  sb_render_config "$tmp"
+  if ! sb_apply_config "$tmp"; then
+    rm -f "$tmp"
+    sv_die "переключение не удалось, работает прошлый конфиг (см. ${LOG_FILE})"
+  fi
+  rm -f "$tmp"
+  sb_state_save
+  sv_ok "активный выход: ${SB_EXIT_NAME}"
+  printf '  вернуться: sbox switch --exit <другое имя>\n\n'
+  sv_finish
+}
+
+# --- sbox dump --------------------------------------------------------------
+sb_cmd_dump() {
+  local no_secrets=0 host port tag uuid_out pbk_out
+  while [ "$#" -gt 0 ]; do
+    case "${1:-}" in
+      --no-secrets) no_secrets=1; shift ;;
+      -h | --help) usage; exit 0 ;;
+      *) if sv_common_flag "$1"; then shift; else sv_die "неизвестный флаг: $1"; fi ;;
+    esac
+  done
+
+  sb_state_load
+  sb_detect
+  [ "$SB_DETECTED_CONF" -eq 1 ] || sv_die "конфига нет - сначала sbox exit или sbox relay"
+
+  host="$(sb_profile_host)"
+  if [ "$SB_TRANSPORT" = "ws" ]; then
+    port="443"
+  else
+    port="$SB_PORT"
+  fi
+  tag="sbox-$(printf '%s' "${SB_DOMAIN:-exit-${SB_PORT}}" | tr -c 'a-zA-Z0-9._-' '_')"
+
+  uuid_out="$SB_UUID"
+  pbk_out="$SB_REALITY_PUBLIC"
+  if [ "$no_secrets" -eq 1 ]; then
+    uuid_out="$(sb_mask "$SB_UUID")"
+    pbk_out="$(sb_mask "$SB_REALITY_PUBLIC")"
+  fi
+
+  printf '\n# ===== sing-box outbound =====\n'
+  printf '{\n'
+  printf '  "type": "vless",\n'
+  printf '  "tag": "%s",\n' "$tag"
+  printf '  "server": "%s",\n' "$host"
+  printf '  "server_port": %s,\n' "$port"
+  printf '  "uuid": "%s",\n' "$uuid_out"
+  if [ "$SB_TRANSPORT" = "ws" ]; then
+    printf '  "transport": {\n'
+    printf '    "type": "ws",\n'
+    printf '    "path": "%s",\n' "$SB_WS_PATH"
+    printf '    "headers": { "Host": "%s" }\n' "$SB_DOMAIN"
+    printf '  },\n'
+    printf '  "tls": {\n'
+    printf '    "enabled": true,\n'
+    printf '    "server_name": "%s",\n' "$SB_DOMAIN"
+    printf '    "utls": { "enabled": true, "fingerprint": "%s" }\n' "$SB_FP"
+    printf '  }\n'
+  else
+    printf '  "flow": "xtls-rprx-vision",\n'
+    printf '  "tls": {\n'
+    printf '    "enabled": true,\n'
+    printf '    "server_name": "%s",\n' "$SB_SNI"
+    printf '    "utls": { "enabled": true, "fingerprint": "%s" },\n' "$SB_FP"
+    printf '    "reality": {\n'
+    printf '      "enabled": true,\n'
+    printf '      "public_key": "%s",\n' "$pbk_out"
+    printf '      "short_id": "%s"\n' "$SB_SHORT_ID"
+    printf '    }\n'
+    printf '  }\n'
+  fi
+  printf '}\n'
+
+  printf '\n# ===== mihomo / Nikki (YAML) =====\n'
+  printf -- '- name: %s\n' "$tag"
+  printf '  type: vless\n'
+  printf '  server: %s\n' "$host"
+  printf '  port: %s\n' "$port"
+  printf '  uuid: %s\n' "$uuid_out"
+  printf '  udp: true\n'
+  printf '  client-fingerprint: %s\n' "$SB_FP"
+  if [ "$SB_TRANSPORT" = "ws" ]; then
+    printf '  network: ws\n'
+    printf '  tls: true\n'
+    printf '  servername: %s\n' "$SB_DOMAIN"
+    printf '  ws-opts:\n'
+    printf '    path: %s\n' "$SB_WS_PATH"
+    printf '    headers:\n'
+    printf '      Host: %s\n' "$SB_DOMAIN"
+  else
+    printf '  network: tcp\n'
+    printf '  tls: true\n'
+    printf '  flow: xtls-rprx-vision\n'
+    printf '  servername: %s\n' "$SB_SNI"
+    printf '  reality-opts:\n'
+    printf '    public-key: %s\n' "$pbk_out"
+    printf '    short-id: %s\n' "$SB_SHORT_ID"
+  fi
+
+  printf '\n# ===== vless:// URI =====\n'
+  if [ "$SB_TRANSPORT" = "ws" ]; then
+    printf 'vless://%s@%s:%s?encryption=none&security=tls&type=ws&path=%s&host=%s&sni=%s&fp=%s#%s\n' \
+      "$uuid_out" "$host" "$port" "$SB_WS_PATH" "$SB_DOMAIN" "$SB_DOMAIN" "$SB_FP" "$tag"
+  else
+    printf 'vless://%s@%s:%s?encryption=none&security=reality&type=tcp&sni=%s&fp=%s&pbk=%s&sid=%s&flow=xtls-rprx-vision#%s\n' \
+      "$uuid_out" "$host" "$port" "$SB_SNI" "$SB_FP" "$pbk_out" "$SB_SHORT_ID" "$tag"
+  fi
+
+  if [ "$SB_TRANSPORT" = "ws" ]; then
+    printf '\n# ===== nginx (если сервер за прокси) =====\n'
+    printf 'location %s {\n' "$SB_WS_PATH"
+    printf '    proxy_pass http://127.0.0.1:%s;\n' "$SB_WS_PORT"
+    printf '    proxy_http_version 1.1;\n'
+    printf '    proxy_set_header Upgrade \\$http_upgrade;\n'
+    printf '    proxy_set_header Connection "upgrade";\n'
+    printf '    proxy_set_header Host \\$host;\n'
+    printf '    proxy_read_timeout 3600s;\n'
+    printf '}\n'
+  fi
+
+  if [ "$no_secrets" -eq 1 ]; then
+    printf '\n(секреты замаскированы: --no-secrets)\n'
+  fi
+  printf '\n'
+}
+
+# --- sbox status ------------------------------------------------------------
+sb_listening() {
+  command -v ss >/dev/null 2>&1 || return 1
+  ss -ltnH 2>/dev/null | awk -v p=":${1}" '$4 ~ p"$" { print $4; exit }'
+}
+
+sb_cmd_status() {
+  while [ "$#" -gt 0 ]; do
+    case "${1:-}" in
+      -h | --help) usage; exit 0 ;;
+      *) if sv_common_flag "$1"; then shift; else sv_die "неизвестный флаг: $1"; fi ;;
+    esac
+  done
+
+  sb_state_load
+  sb_detect
+  sb_report
+
+  if [ "$SB_DETECTED_CONF" -eq 0 ]; then
+    return 0
+  fi
+
+  local listen
+  if [ "$SB_TRANSPORT" = "ws" ]; then
+    listen="$(sb_listening "$SB_WS_PORT")"
+    sb_kv "порт ws" "${listen:-НЕ слушает} (${SB_WS_LISTEN}:${SB_WS_PORT})"
+    if command -v nginx >/dev/null 2>&1; then
+      sb_kv "nginx" "$(systemctl is-active nginx 2>/dev/null || echo '?')"
+    fi
+  else
+    listen="$(sb_listening "$SB_PORT")"
+    sb_kv "порт" "${listen:-НЕ слушает}"
+  fi
+
+  local drop="/etc/systemd/system/${SB_SERVICE}.service.d/override.conf"
+  if [ -f "$drop" ]; then
+    sb_kv "drop-in" "${drop}: $(tr '\n' ' ' <"$drop")"
+  else
+    sb_kv "drop-in" "нет (LimitNOFILE не поднят)"
+  fi
+
+  local lastb
+  lastb="$(find "${SYSADMIN_BACKUP_ROOT}/sbox" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort | tail -1)"
+  sb_kv "последний бэкап" "${lastb:-нет}"
+  printf '\n'
+}
+
+# --- sbox doctor ------------------------------------------------------------
+sb_cmd_doctor() {
+  while [ "$#" -gt 0 ]; do
+    case "${1:-}" in
+      -h | --help) usage; exit 0 ;;
+      *) if sv_common_flag "$1"; then shift; else sv_die "неизвестный флаг: $1"; fi ;;
+    esac
+  done
+
+  sv_require_root
+  sv_init "sbox"
+  sb_state_load
+  sb_detect
+
+  local fails=0 warns=0 ver limit listen end_date code
+  printf '\ndoctor: проверяю узел\n\n'
+
+  if [ -r /etc/os-release ] && . /etc/os-release 2>/dev/null && [ "${ID:-}" = "debian" -o "${ID:-}" = "ubuntu" ]; then
+    printf '  [ok]   ОС %s\n' "${PRETTY_NAME:-unknown}"
+  else
+    printf '  [warn] ОС не Debian/Ubuntu - скрипт рассчитан на них\n'
+    warns=$((warns + 1))
+  fi
+
+  if command -v "$SB_BIN" >/dev/null 2>&1; then
+    ver="$(sb_version)"
+    printf '  [ok]   sing-box %s (%s)\n' "$ver" "$(command -v "$SB_BIN")"
+    case "$ver" in
+      1.1[2-9]* | 1.[2-9]*)
+        printf '  [warn] версия %s: схема конфига новее, чем 1.11. Если не проверяли - сделайте sbox install --version 1.11.15\n' "$ver"
+        warns=$((warns + 1))
+        ;;
+    esac
+  else
+    printf '  [fail] sing-box не установлен\n'
+    fails=$((fails + 1))
+  fi
+
+  for p in jq openssl curl; do
+    if command -v "$p" >/dev/null 2>&1; then
+      printf '  [ok]   %s есть\n' "$p"
+    else
+      printf '  [fail] нет %s\n' "$p"
+      fails=$((fails + 1))
+    fi
+  done
+
+  if [ "$SB_DETECTED_CONF" -eq 1 ]; then
+    printf '  [ok]   конфиг есть: %s\n' "$SB_CONFIG"
+    if command -v "$SB_BIN" >/dev/null 2>&1; then
+      if "$SB_BIN" check -c "$SB_CONFIG" >/dev/null 2>&1; then
+        printf '  [ok]   sing-box check проходит\n'
+      else
+        printf '  [fail] sing-box check НЕ проходит: %s\n' "$("$SB_BIN" check -c "$SB_CONFIG" 2>&1 | head -3 | tr '\n' ' ')"
+        fails=$((fails + 1))
+      fi
+    fi
+  else
+    printf '  [warn] конфига нет: %s\n' "$SB_CONFIG"
+    warns=$((warns + 1))
+  fi
+
+  if command -v systemctl >/dev/null 2>&1; then
+    limit="$(systemctl show -p LimitNOFILE --value "$SB_SERVICE" 2>/dev/null || echo '?')"
+    if [ "$limit" = "65535" ]; then
+      printf '  [ok]   LimitNOFILE=%s\n' "$limit"
+    else
+      printf '  [warn] LimitNOFILE=%s (ожидали 65535): sbox install\n' "$limit"
+      warns=$((warns + 1))
+    fi
+    if systemctl is-active --quiet "$SB_SERVICE"; then
+      printf '  [ok]   %s active\n' "$SB_SERVICE"
+    else
+      printf '  [fail] %s не активен: journalctl -u %s -n 50 --no-pager\n' "$SB_SERVICE" "$SB_SERVICE"
+      fails=$((fails + 1))
+    fi
+  fi
+
+  if [ "$SB_DETECTED_CONF" -eq 1 ]; then
+    if [ "$SB_TRANSPORT" = "ws" ]; then
+      listen="$(sb_listening "$SB_WS_PORT")"
+      if [ -n "$listen" ]; then
+        printf '  [ok]   ws слушает %s\n' "$listen"
+      else
+        printf '  [fail] порт %s не слушается - nginx отдаст 502\n' "$SB_WS_PORT"
+        fails=$((fails + 1))
+      fi
+      if [ -f "/etc/letsencrypt/live/${SB_DOMAIN}/fullchain.pem" ]; then
+        end_date="$(openssl x509 -enddate -noout -in "/etc/letsencrypt/live/${SB_DOMAIN}/fullchain.pem" 2>/dev/null | cut -d= -f2)"
+        printf '  [ok]   сертификат %s до %s\n' "$SB_DOMAIN" "$end_date"
+      else
+        printf '  [fail] нет сертификата для %s\n' "$SB_DOMAIN"
+        fails=$((fails + 1))
+      fi
+      if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+        printf '  [ok]   nginx -t проходит\n'
+      else
+        printf '  [warn] nginx -t не проходит\n'
+        warns=$((warns + 1))
+      fi
+    else
+      listen="$(sb_listening "$SB_PORT")"
+      if [ -n "$listen" ]; then
+        printf '  [ok]   порт %s слушает: %s\n' "$SB_PORT" "$listen"
+      else
+        printf '  [fail] порт %s не слушается\n' "$SB_PORT"
+        fails=$((fails + 1))
+      fi
+    fi
+  fi
+
+  if [ "$SB_ROLE" = "relay" ] && [ -n "$EX_HOST" ]; then
+    if sb_probe_exit "$EX_HOST" "$EX_PORT" "$EX_SNI" >/dev/null 2>&1; then
+      printf '  [ok]   выход %s (%s:%s) достижим\n' "$EX_NAME" "$EX_HOST" "$EX_PORT"
+    else
+      printf '  [fail] выход %s (%s:%s) недостижим\n' "$EX_NAME" "$EX_HOST" "$EX_PORT"
+      fails=$((fails + 1))
+    fi
+  fi
+
+  printf '\n  итог: %s критичных, %s предупреждений\n\n' "$fails" "$warns"
+  if [ "$fails" -gt 0 ]; then
+    return 1
+  fi
+  return 0
+}
+
+# --- wireguard (ленивый endpoint) -------------------------------------------
+sb_wg_conf_path() {
+  printf '/etc/wireguard/%s.conf' "${SB_WG_INTERFACE:-wg0}"
+}
+
+sb_wg_require() {
+  local need=()
+  dpkg -s wireguard-tools >/dev/null 2>&1 || need+=(wireguard-tools)
+  if [ "${#need[@]}" -gt 0 ]; then
+    sv_log "ставлю: ${need[*]}"
+    sv_run env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    sv_run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends wireguard-tools
+    sv_note_change "пакет: wireguard-tools"
+  fi
+  sv_require_cmd wg
+}
+
+sb_wg_unit_write() {
+  local unit="/etc/systemd/system/sbox-wg.service" tmp
+  tmp="$(mktemp "${TMPDIR:-/tmp}/sbox-wg.XXXXXX")"
+  {
+    printf '[Unit]\n'
+    printf 'Description=sbox wireguard endpoint (lazy)\n'
+    printf 'After=network-online.target\n'
+    printf 'Wants=network-online.target\n\n'
+    printf '[Service]\n'
+    printf 'Type=oneshot\n'
+    printf 'RemainAfterExit=yes\n'
+    printf 'ExecStart=/usr/bin/wg-quick up %s\n' "${SB_WG_INTERFACE:-wg0}"
+    printf 'ExecStop=/usr/bin/wg-quick down %s\n\n' "${SB_WG_INTERFACE:-wg0}"
+    printf '[Install]\n'
+    printf '# WantedBy не задан намеренно: интерфейс поднимается лениво, не при загрузке\n'
+  } >"$tmp"
+  sv_write_file "$unit" "$tmp" 0644
+  rm -f "$tmp"
+  sv_systemctl daemon-reload
+}
+
+sb_wg_init() {
+  local port="51820" address="10.201.0.1/24" conf priv pub
+  while [ "$#" -gt 0 ]; do
+    case "${1:-}" in
+      --port) port="${2:?}"; shift 2 ;;
+      --address) address="${2:?}"; shift 2 ;;
+      --interface) SB_WG_INTERFACE="${2:?}"; shift 2 ;;
+      *) sv_die "неизвестный флаг для wg init: $1" ;;
+    esac
+  done
+  [ -n "$SB_WG_INTERFACE" ] || SB_WG_INTERFACE="wg0"
+  conf="$(sb_wg_conf_path)"
+
+  sb_wg_require
+  mkdir -p /etc/wireguard
+  chmod 700 /etc/wireguard
+
+  if [ -f "$conf" ]; then
+    sv_ok "конфиг WG уже есть: ${conf}"
+  else
+    priv="$(wg genkey)"
+    pub="$(printf '%s' "$priv" | wg pubkey)"
+    local tmp
+    tmp="$(mktemp "${TMPDIR:-/tmp}/sbox-wgconf.XXXXXX")"
+    {
+      printf '[Interface]\n'
+      printf 'Address = %s\n' "$address"
+      printf 'ListenPort = %s\n' "$port"
+      printf 'PrivateKey = %s\n' "$priv"
+      printf '# публичный ключ сервера: %s\n' "$pub"
+    } >"$tmp"
+    sv_backup_file "$conf"
+    install -m 600 "$tmp" "$conf"
+    rm -f "$tmp"
+    printf '%s\n' "$pub" >"${SB_STATE_DIR}/wg-pubkey.txt"
+    chmod 600 "${SB_STATE_DIR}/wg-pubkey.txt"
+    sv_note_change "создан WG-интерфейс ${SB_WG_INTERFACE} (${address}, порт ${port})"
+    sv_ok "ключи WG сгенерированы, публичный: ${pub}"
+  fi
+
+  sb_wg_unit_write
+  SB_WG_INTERFACE="${SB_WG_INTERFACE}"
+  sb_state_save
+  sv_ok "юнит sbox-wg создан, при загрузке НЕ стартует (ленивый)"
+  printf '  поднять: sbox wg up\n  добавить пир: sbox wg add --name phone --pubkey <KEY> --allowed-ips 10.201.0.2/32\n\n'
+}
+
+sb_wg_add() {
+  local name="" pubkey="" allowed="" endpoint="" keepalive="25"
+  while [ "$#" -gt 0 ]; do
+    case "${1:-}" in
+      --name) name="${2:?}"; shift 2 ;;
+      --pubkey) pubkey="${2:?}"; shift 2 ;;
+      --allowed-ips) allowed="${2:?}"; shift 2 ;;
+      --endpoint) endpoint="${2:?}"; shift 2 ;;
+      --keepalive) keepalive="${2:?}"; shift 2 ;;
+      *) sv_die "неизвестный флаг для wg add: $1" ;;
+    esac
+  done
+  sb_valid_name "$name" || sv_die "имя пира только [A-Za-z0-9._-]"
+  [ -n "$pubkey" ] || sv_die "нужен --pubkey"
+  [ -n "$allowed" ] || sv_die "нужен --allowed-ips (например 10.201.0.2/32)"
+  local conf
+  conf="$(sb_wg_conf_path)"
+  [ -f "$conf" ] || sv_die "нет ${conf}: сначала sbox wg init"
+  if grep -q "PublicKey = ${pubkey}" "$conf" 2>/dev/null; then
+    sv_ok "пир с таким ключом уже есть"
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    sv_log "  [dry-run] добавил бы пира ${name} (${allowed})"
+    return 0
+  fi
+  {
+    printf '\n[Peer]\n'
+    printf '# name = %s\n' "$name"
+    printf 'PublicKey = %s\n' "$pubkey"
+    printf 'AllowedIPs = %s\n' "$allowed"
+    if [ -n "$endpoint" ]; then
+      printf 'Endpoint = %s\n' "$endpoint"
+    fi
+    if [ "$keepalive" != "0" ]; then
+      printf 'PersistentKeepalive = %s\n' "$keepalive"
+    fi
+  } >>"$conf"
+  sv_note_change "добавлен WG-пир '${name}' (${allowed})"
+
+  mkdir -p "$SB_STATE_DIR"
+  chmod 700 "$SB_STATE_DIR"
+  [ -f "$SB_WG_FILE" ] || { printf '#name\tpubkey\tallowed_ips\tendpoint\n' >"$SB_WG_FILE"; chmod 600 "$SB_WG_FILE"; }
+  printf '%s\t%s\t%s\t%s\n' "$name" "$pubkey" "$allowed" "$endpoint" >>"$SB_WG_FILE"
+
+  if systemctl is-active --quiet sbox-wg 2>/dev/null; then
+    wg syncconf "$SB_WG_INTERFACE" <(wg-quick strip "$SB_WG_INTERFACE") && sv_ok "пир добавлен на живой интерфейс"
+  else
+    sv_ok "пир записан, интерфейс выключен (поднимется с sbox wg up)"
+  fi
+}
+
+sb_wg_del() {
+  local name="${1:-}" conf
+  [ -n "$name" ] || sv_die "нужно имя пира: sbox wg del NAME"
+  conf="$(sb_wg_conf_path)"
+  [ -f "$conf" ] || sv_die "нет ${conf}"
+  local pubkey
+  pubkey="$(awk -F'\t' -v n="$name" '$1 == n { print $2; exit }' "$SB_WG_FILE" 2>/dev/null || true)"
+  [ -n "$pubkey" ] || sv_die "пир '${name}' не найден в ${SB_WG_FILE}"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    sv_log "  [dry-run] удалил бы пира ${name}"
+    return 0
+  fi
+  awk -v key="$pubkey" '
+    /^\[Peer\]/ { blk = ""; keep = 1; in_peer = 1 }
+    in_peer && /PublicKey = / && index($0, key) { keep = 0 }
+    {
+      if (in_peer) { blk = blk $0 "\n"; if (keep) printf "%s", $0 "\n" }
+      else printf "%s\n", $0
+      if (in_peer && /^$/ ) { in_peer = 0 }
+    }
+    END { if (in_peer && keep) printf "%s", blk }
+  ' "$conf" >"${conf}.new"
+  cat "${conf}.new" >"$conf"
+  rm -f "${conf}.new"
+  awk -F'\t' -v n="$name" '$1 != n' "$SB_WG_FILE" >"${SB_WG_FILE}.new" && cat "${SB_WG_FILE}.new" >"$SB_WG_FILE" && rm -f "${SB_WG_FILE}.new"
+  sv_note_change "удалён WG-пир '${name}'"
+  sv_ok "пир '${name}' удалён"
+}
+
+sb_cmd_wg() {
+  local sub="${1:-status}"
+  if [ "$#" -gt 0 ]; then shift; fi
+
+  sb_state_load
+  [ -n "$SB_WG_INTERFACE" ] || SB_WG_INTERFACE="wg0"
+  local conf
+  conf="$(sb_wg_conf_path)"
+
+  case "$sub" in
+    list | status)
+      if ! command -v wg >/dev/null 2>&1; then
+        sv_warn "wireguard-tools не установлен (sbox wg init поставит)"
+        return 0
+      fi
+      if [ ! -f "$conf" ]; then
+        printf '\n  wireguard: не настроен (sbox wg init)\n\n'
+        return 0
+      fi
+      printf '\n  интерфейс   %s (%s), ListenPort %s\n' \
+        "$SB_WG_INTERFACE" \
+        "$(awk -F' = ' '/^Address/{print $2}' "$conf")" \
+        "$(awk -F' = ' '/^ListenPort/{print $2}' "$conf")"
+      printf '  состояние   %s\n' "$(systemctl is-active sbox-wg 2>/dev/null || echo 'выключен (ленивый)')"
+      printf '  конфиг      %s\n' "$conf"
+      if [ -f "$SB_WG_FILE" ]; then
+        printf '\n  %-12s %-16s %-20s %s\n' NAME PUBKEY ALLOWED-IPS ENDPOINT
+        awk -F'\t' 'NF && $1 !~ /^#/ { printf "  %-12s %-16s %-20s %s\n", $1, substr($2,1,14) "…", $3, $4 }' "$SB_WG_FILE"
+      fi
+      if systemctl is-active --quiet sbox-wg 2>/dev/null; then
+        printf '\n'
+        wg show "$SB_WG_INTERFACE" 2>/dev/null || true
+      fi
+      printf '\n'
+      ;;
+    up)
+      sv_require_root
+      [ -f "$conf" ] || sv_die "нет ${conf}: сначала sbox wg init"
+      sv_init "sbox"
+      sv_systemctl start sbox-wg
+      sb_state_save
+      sv_ok "WG поднят (после перезагрузки не поднимется сам)"
+      ;;
+    down)
+      sv_require_root
+      sv_init "sbox"
+      sv_systemctl stop sbox-wg
+      sv_ok "WG остановлен"
+      ;;
+    init)
+      sv_require_root
+      sv_init "sbox"
+      sb_wg_init "$@"
+      ;;
+    add)
+      sv_require_root
+      sv_init "sbox"
+      sb_wg_add "$@"
+      ;;
+    del)
+      sv_require_root
+      sv_init "sbox"
+      sb_wg_del "$@"
+      ;;
+    *)
+      sv_die "неизвестная подкоманда wg: ${sub} (init | add | del | up | down | status | list)"
+      ;;
+  esac
+}
+
+# --- визард -----------------------------------------------------------------
+sb_wizard() {
+  sb_state_load
+  sb_detect
+  sb_report
+
+  if [ ! -t 0 ]; then
+    return 0
+  fi
+
+  if [ "$SB_DETECTED_CONF" -eq 0 ]; then
+    printf 'sing-box на этом узле не настроен.\n\n'
+    local role
+    sv_ask_choice role "что это за узел?" "exit" \
+      "exit - сюда подключаются клиенты" \
+      "relay - сам ходит на выход (посредник)"
+    case "$role" in
+      exit*) sb_cmd_exit ;;
+      relay*) sb_cmd_relay ;;
+    esac
+    return 0
+  fi
+
+  local choice
+  while :; do
+    printf 'что делаем?\n'
+    printf '  1) подробный статус\n'
+    printf '  2) профиль для подключения\n'
+    if [ "$SB_ROLE" = "relay" ]; then
+      printf '  3) сменить выход\n'
+      printf '  4) каталог выходов\n'
+    fi
+    printf '  5) пересоздать вход\n'
+    printf '  6) wireguard\n'
+    printf '  7) диагностика\n'
+    printf '  8) установить/обновить sing-box\n'
+    printf '  0) выход\n'
+    printf 'выбор [0]: '
+    read -r choice || return 0
+
+    case "${choice:-0}" in
+      1) sb_cmd_status ;;
+      2) sb_cmd_dump ;;
+      3)
+        if [ "$SB_ROLE" = "relay" ]; then
+          sb_cmd_switch
+        else
+          printf '  этот узел - выход, менять нечего\n'
+        fi
+        ;;
+      4)
+        if [ "$SB_ROLE" = "relay" ]; then
+          sb_cmd_exits list
+        else
+          printf '  каталог выходов нужен только посреднику\n'
+        fi
+        ;;
+      5)
+        if [ "$SB_ROLE" = "relay" ]; then
+          sb_cmd_relay
+        else
+          sb_cmd_exit
+        fi
+        ;;
+      6)
+        sb_cmd_wg status
+        printf '  команды: sbox wg init | add | del | up | down\n\n'
+        ;;
+      7) sb_cmd_doctor ;;
+      8) sb_cmd_install ;;
+      0 | q | Q) return 0 ;;
+      *) printf '  нет такого пункта\n' ;;
+    esac
+
+    sb_state_load
+    sb_detect
+    sb_report
+  done
+}
+
+# --- dispatch ---------------------------------------------------------------
+case "$cmd" in
+  "" ) sb_wizard ;;
+  help | -h | --help) usage ;;
+  install) sb_cmd_install "$@" ;;
+  exit) sb_cmd_exit "$@" ;;
+  relay) sb_cmd_relay "$@" ;;
+  switch) sb_cmd_switch "$@" ;;
+  exits) sb_cmd_exits "$@" ;;
+  dump) sb_cmd_dump "$@" ;;
+  status) sb_cmd_status "$@" ;;
+  doctor) sb_cmd_doctor "$@" ;;
+  wg) sb_cmd_wg "$@" ;;
+  --rollback=*)
+    exec "${LIB_DIR}/rollback.sh" --script sbox --ts "${cmd#--rollback=}" --yes
+    ;;
+  --rollback)
+    exec "${LIB_DIR}/rollback.sh" --script sbox --yes
+    ;;
+  *)
+    printf 'неизвестная команда: %s\n\n' "$cmd" >&2
+    usage
+    exit 1
+    ;;
+esac
