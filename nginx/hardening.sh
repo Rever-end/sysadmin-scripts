@@ -26,14 +26,17 @@ fi
 
 usage() {
   cat <<'EOF'
-nginx-hardening - аудит и правка nginx.
+nginx-hardening - аудит и аккуратная правка nginx.
 
-  nginx-hardening [--report]   карта доступа: vhost'ы, TLS, basic auth, локации
-  nginx-hardening --help       эта справка
+  nginx-hardening                      карта доступа (то же, что --report)
+  nginx-hardening --report             vhost'ы, TLS, basic auth, локации
+  nginx-hardening --apply --server-name D [--hsts-max-age N] [--no-ocsp]
+                                       добавить в vhost HSTS и OCSP stapling
+  nginx-hardening --rollback[=TS]      откатить изменения
+  --dry-run                            показать diff, ничего не менять
 
-Пока реализован только --report: ничего не меняет и не перезагружает.
-Режимы правки (TLS-профиль, HSTS, basic auth, auth-off) появятся после
-того, как посмотрим карту на живом узле.
+Правка идёт в маркерном блоке сразу после listen 443. Бэкап, nginx -t,
+reload и сверка кода ответа до/после - с автоматическим откатом при расхождении.
 EOF
   sv_common_help
 }
@@ -207,6 +210,12 @@ ng_apply() {
     sv_die "в ${real} не нашёл 'listen 443' - похоже, это не TLS-vhost"
   fi
 
+  if cmp -s "$tmp" "$real"; then
+    rm -f "$tmp"
+    sv_ok "уже в нужном состоянии: hsts=${hsts}, ocsp=${ocsp} - правок нет"
+    return 0
+  fi
+
   if [ "$DRY_RUN" -eq 1 ]; then
     sv_head "что изменится в ${real}"
     diff -u "$real" "$tmp" | sed 's/^/  /' || true
@@ -255,9 +264,15 @@ while [ "$#" -gt 0 ]; do
     --server-name) NG_NAME="${2:?нужно имя vhost}"; shift 2 ;;
     --hsts-max-age) NG_HSTS="${2:?нужно число}"; shift 2 ;;
     --no-ocsp) NG_OCSP=0; shift ;;
+    --rollback=*) exec "${SELF_DIR}/../lib/rollback.sh" --script "$SCRIPT_NAME" --ts "${1#--rollback=}" --yes ;;
+    --rollback) exec "${SELF_DIR}/../lib/rollback.sh" --script "$SCRIPT_NAME" --yes ;;
     -h | --help) usage; exit 0 ;;
-    --dry-run | --no-dry-run | -y | --yes | --non-interactive | --batch | --interactive | --debug) shift ;;
-    *) sv_die "неизвестный флаг: $1 (см. --help)" ;;
+    *)
+      if ! sv_common_flag "$1"; then
+        sv_die "неизвестный флаг: $1 (см. --help)"
+      fi
+      shift
+      ;;
   esac
 done
 
