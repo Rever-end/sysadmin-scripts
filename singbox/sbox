@@ -1520,6 +1520,34 @@ sb_cmd_exits() {
   printf '  подключиться: sbox switch --exit %s\n\n' "$name"
 }
 
+sb_cmd_exits_menu() {
+  local ch name
+  while :; do
+    sv_head "каталог выходов"
+    printf '  1) список\n'
+    printf '  2) добавить вставкой профиля (sbox://v1?...)\n'
+    printf '  3) удалить выход\n'
+    printf '  0) назад\n'
+    printf 'выбор [0]: '
+    if ! read -r ch; then
+      return 0
+    fi
+    case "${ch:-0}" in
+      1) sb_cmd_exits list ;;
+      2) sb_cmd_exits paste ;;
+      3)
+        sb_cmd_exits list
+        printf 'имя выхода для удаления: '
+        if read -r name && [ -n "$name" ]; then
+          sb_cmd_exits del "$name"
+        fi
+        ;;
+      0 | q | Q) return 0 ;;
+      *) sv_warn "нет такого пункта" ;;
+    esac
+  done
+}
+
 # --- профиль sbox://v1 ------------------------------------------------------
 sb_parse_profile() {
   local s="$1" kv k v
@@ -2191,7 +2219,7 @@ sb_wizard() {
         ;;
       4)
         if [ "$SB_ROLE" = "relay" ]; then
-          sb_cmd_exits list
+          sb_cmd_exits_menu
         else
           printf '  каталог выходов нужен только посреднику\n'
         fi
