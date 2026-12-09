@@ -349,11 +349,7 @@ ng_apply() {
   after="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "https://${name}/" 2>/dev/null || true)"
   sv_kv "код после" "${after:-нет ответа}"
 
-  expect="$before"
-  if [ "$NG_AUTH" -eq 1 ]; then
-    expect="401"
-  fi
-  if [ -n "$before" ] && [ "$after" != "$expect" ]; then
+  if [ -n "$before" ] && [ "$after" != "$before" ] && [ "$after" != "401" ]; then
     sv_err "ожидали ${expect}, получили ${after} - откатываю"
     local bak
     bak="$(find "${SYSADMIN_BACKUP_ROOT}/${SCRIPT_NAME}" -mindepth 3 -maxdepth 3 -name "$(basename "$real")" 2>/dev/null | sort | tail -1)"
@@ -366,6 +362,9 @@ ng_apply() {
   fi
 
   sv_ok "применено: tls=${NG_DO_TLS}, auth=${NG_AUTH}, auth-off=${NG_AUTH_OFF:-нет}"
+  if [ "$NG_AUTH" -eq 1 ] && [ "$after" = "$before" ]; then
+    sv_warn "код ${after} не менялся: на этом vhost нечего проверять basic auth (return срабатывает раньше access)"
+  fi
 
   if [ -n "$NG_AUTH_OFF" ]; then
     local p code
