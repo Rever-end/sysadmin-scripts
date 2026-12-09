@@ -93,7 +93,7 @@ done
 
 [ "$(id -u)" -eq 0 ] || die "нужен root (сейчас: $(id -un))"
 : >"$LOG_FILE"
-inf "=== bootstrap sysadmin-scripts, режим: ${MODE}${DRY_RUN:+, dry-run} ==="
+if [ "$DRY_RUN" -eq 1 ]; then inf "=== bootstrap sysadmin-scripts, режим: ${MODE}, dry-run ==="; else inf "=== bootstrap sysadmin-scripts, режим: ${MODE} ==="; fi
 inf "лог: $LOG_FILE"
 
 # --- проверка ОС ------------------------------------------------------------
@@ -161,14 +161,15 @@ link_scripts() {
   for pair in "${LINKS[@]}"; do
     name="${pair%%:*}"
     path="${pair#*:}"
-    if [ ! -f "${INSTALL_DIR}/${path}" ]; then
+    if [ ! -s "${INSTALL_DIR}/${path}" ]; then
       wrn "пропускаю ${name}: ${path} ещё нет в репозитории"
+      if [ -L "${BIN_DIR}/${name}" ]; then run rm -f "${BIN_DIR}/${name}"; fi
       continue
     fi
     run ln -sfn "${INSTALL_DIR}/${path}" "${BIN_DIR}/${name}"
     inf "  ${BIN_DIR}/${name} -> ${path}"
   done
-  if [ -f "${INSTALL_DIR}/lib/common.sh" ]; then
+  if [ -s "${INSTALL_DIR}/lib/common.sh" ]; then
     run ln -sfn "${INSTALL_DIR}/lib/common.sh" "${LIB_LINK_DIR}/common.sh"
     inf "  ${LIB_LINK_DIR}/common.sh -> lib/common.sh"
   fi
