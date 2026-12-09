@@ -754,7 +754,7 @@ sb_cmd_exit() {
   sb_detect
 
   if [ "$SB_DETECTED_CONF" -eq 1 ]; then
-    sv_warn "на узле уже есть конфиг: ${SB_ROLE}/${SB_TRANSPORT}, порт ${SB_PORT}"
+    if [ "$SB_ROLE" = "foreign" ]; then sv_warn "на узле чужой конфиг (${SB_INBOUND_TYPE:-?}, порт ${SB_PORT}) - будет перезаписан"; else sv_warn "на узле уже есть конфиг: ${SB_ROLE}/${SB_TRANSPORT}, порт ${SB_PORT}"; fi
     sv_confirm "Пересоздать вход? текущие клиенты отвалятся" || sv_die "отменено пользователем"
   fi
 
@@ -1104,7 +1104,7 @@ sb_cmd_exits() {
   local sub="${1:-list}" replace=0
   if [ "$#" -gt 0 ]; then shift; fi
 
-  local name="" tr="reality" host="" port="443" sni="" uuid="" pbk="" sid="" path_ws="" profile=""
+  local name="" tr="reality" host="" port="443" sni="" uuid="" pbk="" sid="" path_ws="" profile="" paste=0
 
   case "$sub" in
     list)
@@ -1178,10 +1178,18 @@ sb_cmd_exits() {
         --short-id) sid="${2:?}"; shift 2 ;;
         --ws-path) path_ws="${2:?}"; shift 2 ;;
         --profile) profile="${2:?}"; shift 2 ;;
+        --paste) paste=1; shift ;;
         --replace) replace=1; shift ;;
         *) if sv_common_flag "$1"; then shift; else sv_die "неизвестный флаг: $1"; fi ;;
       esac
     done
+    if [ "$paste" -eq 1 ]; then
+      if [ -t 0 ]; then
+        printf 'вставь профиль sbox://v1?... и нажми Enter:\n> ' >&2
+      fi
+      IFS= read -r profile || true
+      [ -n "$profile" ] || sv_die "пустой ввод"
+    fi
     if [ -n "$profile" ]; then
       sb_parse_profile "$profile"
       name="${name:-$P_NAME}"
@@ -1423,8 +1431,8 @@ sb_cmd_dump() {
   uuid_out="$SB_UUID"
   pbk_out="$SB_REALITY_PUBLIC"
   if [ "$no_secrets" -eq 1 ]; then
-    uuid_out="$(sb_mask "$SB_UUID")"
-    pbk_out="$(sb_mask "$SB_REALITY_PUBLIC")"
+    uuid_out="***"
+    pbk_out="***"
   fi
 
   printf '\n# ===== sing-box outbound =====\n'
