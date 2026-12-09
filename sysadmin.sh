@@ -58,8 +58,13 @@ sa_badge() {
 
 sa_line() {
   local num="$1" name="$2" desc="$3" state="$4" kind="$5"
-  printf '  %s%s%s) %s %s %s\n' "$C_CYAN" "$num" "$C_RESET" \
-    "$(sa_pad "$name" 12)" "$(sa_pad "$desc" 40)" "$(sa_badge "$state" "$kind")"
+  if [ -n "$state" ]; then
+    printf '  %s%s%s) %s %s %s\n' "$C_CYAN" "$num" "$C_RESET" \
+      "$(sa_pad "$name" 12)" "$(sa_pad "$desc" 38)" "$(sa_badge "$state" "$kind")"
+  else
+    printf '  %s%s%s) %s %s\n' "$C_CYAN" "$num" "$C_RESET" \
+      "$(sa_pad "$name" 12)" "$desc"
+  fi
 }
 
 # --- инфо о сервере ---------------------------------------------------------
@@ -186,11 +191,11 @@ sa_menu() {
     sb="${sb%|*}"
 
     sv_head "что настраиваем"
-    sa_line 1 "fail2ban" "защита SSH, recidive, ротация логов" "$fb" "$fb_kind"
-    sa_line 2 "туннель" "sing-box: выход, посредник, переключение" "$sb" "$sb_kind"
-    sa_line 3 "wireguard" "маршруты к SIP и пиры" "ещё не написан" "dim"
+    sa_line 1 "fail2ban" "защита SSH, recidive, логи" "$fb" "$fb_kind"
+    sa_line 2 "туннель" "exit, relay, переключение" "$sb" "$sb_kind"
+    sa_line 3 "wireguard" "маршруты к SIP, пиры" "ещё не написан" "dim"
     sa_line 4 "nginx" "TLS, mTLS, basic auth" "ещё не написан" "dim"
-    sa_line 5 "бэкап" "сбор конфигов со всех узлов" "ещё не написан" "dim"
+    sa_line 5 "бэкап" "сбор конфигов с узлов" "ещё не написан" "dim"
     sa_line 6 "диагностика" "порты, сервисы, ошибки" "" "dim"
     sa_line 0 "выход" "" "" "dim"
     printf '\nвыбор [0]: '

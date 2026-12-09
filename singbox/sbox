@@ -798,6 +798,16 @@ sb_cmd_exit() {
   sv_detect_os
   sv_init "sbox"
   sb_state_load
+  if ! command -v "$SB_BIN" >/dev/null 2>&1; then
+    sv_log "sing-box не установлен - ставлю"
+    sb_cmd_install
+  fi
+  sb_state_load
+  if ! command -v "$SB_BIN" >/dev/null 2>&1; then
+    sv_log "sing-box не установлен - ставлю"
+    sb_cmd_install
+  fi
+  sb_state_load
   sb_detect
 
   if [ "$SB_DETECTED_CONF" -eq 1 ]; then
@@ -890,6 +900,13 @@ sb_cmd_exit() {
 
   printf '\n  профиль для relay (там: sbox exits add --paste):\n'
   printf '  %s\n\n' "$(sb_profile_line)"
+  sv_head "проверка"
+  if sb_cmd_selftest; then
+    :
+  else
+    sv_warn "сквозная проверка не прошла, конфиг оставлен. Дальше: sbox doctor"
+  fi
+
   sv_finish
 }
 
@@ -1007,6 +1024,13 @@ sb_cmd_relay() {
 
   printf '\n  профиль для домашних клиентов:\n'
   printf '  %s\n\n' "$(sb_profile_line)"
+  sv_head "проверка"
+  if sb_cmd_selftest; then
+    :
+  else
+    sv_warn "сквозная проверка не прошла, конфиг оставлен. Дальше: sbox doctor"
+  fi
+
   sv_finish
 }
 
