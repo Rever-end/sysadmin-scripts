@@ -144,6 +144,28 @@ sa_singbox() {
   fi
 }
 
+sa_wireguard() {
+  if [ -s /etc/sing-box/sbox/wg.conf ]; then
+    printf 'endpoint в sing-box|ok'
+  else
+    printf 'не настроен|dim'
+  fi
+}
+
+sa_nginx() {
+  local n
+  if ! command -v nginx >/dev/null 2>&1; then
+    printf 'не установлен|dim'
+    return 0
+  fi
+  n="$(grep -l sysadmin:nginx-tls /etc/nginx/sites-enabled/* 2>/dev/null | wc -l)"
+  if [ "${n:-0}" -gt 0 ]; then
+    printf 'HSTS на %s сайт(ах)|ok' "$n"
+  else
+    printf 'без HSTS|warn'
+  fi
+}
+
 sa_diag() {
   sv_head "диагностика"
   printf 'сервисы с ошибками:\n'
@@ -181,11 +203,17 @@ sa_call() {
 
 # --- меню -------------------------------------------------------------------
 sa_menu() {
-  local ch fb fb_kind sb sb_kind
+  local ch fb fb_kind sb sb_kind wg wg_kind ng ng_kind
   while :; do
     fb="$(sa_fail2ban)"
     fb_kind="${fb#*|}"
     fb="${fb%|*}"
+    wg="$(sa_wireguard)"
+    wg_kind="${wg#*|}"
+    wg="${wg%|*}"
+    ng="$(sa_nginx)"
+    ng_kind="${ng#*|}"
+    ng="${ng%|*}"
     sb="$(sa_singbox)"
     sb_kind="${sb#*|}"
     sb="${sb%|*}"
@@ -193,8 +221,8 @@ sa_menu() {
     sv_head "что настраиваем"
     sa_line 1 "fail2ban" "защита SSH, recidive, логи" "$fb" "$fb_kind"
     sa_line 2 "туннель" "exit, relay, переключение" "$sb" "$sb_kind"
-    sa_line 3 "wireguard" "маршруты к SIP, пиры" "ещё не написан" "dim"
-    sa_line 4 "nginx" "TLS, mTLS, basic auth" "ещё не написан" "dim"
+    sa_line 3 "wireguard" "endpoint в sing-box (sbox wg)" "$wg" "$wg_kind"
+    sa_line 4 "nginx" "TLS, HSTS, basic auth" "$ng" "$ng_kind"
     sa_line 5 "бэкап" "сбор конфигов с узлов" "ещё не написан" "dim"
     sa_line 6 "диагностика" "порты, сервисы, ошибки" "" "dim"
     sa_line 0 "выход" "" "" "dim"
@@ -207,7 +235,9 @@ sa_menu() {
     case "${ch:-0}" in
       1) sa_call sysadmin-fail2ban ;;
       2) sa_call sbox ;;
-      3 | 4 | 5) sv_warn "этот скрипт ещё не написан" ;;
+      3) sa_call sbox wg ;;
+      4) sa_call sysadmin-nginx ;;
+      5) sv_warn "этот скрипт ещё не написан" ;;
       6) sa_diag ;;
       0 | q | Q) return 0 ;;
       *) sv_warn "нет такого пункта" ;;

@@ -31,7 +31,6 @@ LINKS=(
   "sysadmin:sysadmin.sh"
   "sbox:singbox/sbox"
   "sysadmin-fail2ban:fail2ban/install-fail2ban.sh"
-  "sysadmin-wireguard:wireguard/setup.sh"
   "sysadmin-nginx:nginx/hardening.sh"
   "sysadmin-backup:backup/configs.sh"
   "sysadmin-rollback:lib/rollback.sh"
