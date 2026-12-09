@@ -268,6 +268,7 @@ cat >"$LOGROTATE" <<'EOF'
     compress
     delaycompress
     copytruncate
+    su root adm
     create 0640 root adm
 }
 EOF
