@@ -1660,6 +1660,13 @@ sb_cmd_status() {
   sb_state_load
   sb_detect
   sb_report
+  if ! command -v "$SB_BIN" >/dev/null 2>&1; then
+    sv_warn "бинарь sing-box не установлен"
+    if sv_confirm "Поставить sing-box сейчас?"; then
+      sb_cmd_install
+    fi
+    return 0
+  fi
 
   if [ "$SB_DETECTED_CONF" -eq 0 ]; then
     return 0
