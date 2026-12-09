@@ -139,6 +139,15 @@ case "$MAX_RETRY" in
   '' | *[!0-9]*) sv_die "--maxretry должен быть целым числом" ;;
 esac
 
+# ignoreip: разделители -> пробелы, проверка что каждый токен это IP/CIDR
+IGNORE_IP_EXTRA="$(printf '%s' "$IGNORE_IP_EXTRA" | tr ',;' '  ' | tr -s ' \t' ' ' | sed 's/^ *//; s/ *$//')"
+if [ -n "$IGNORE_IP_EXTRA" ]; then
+  for _tok in $IGNORE_IP_EXTRA; do
+    case "$_tok" in
+      *[!0-9a-fA-F:./]*) sv_die "ignoreip: '$_tok' не похоже на IP или CIDR (ожидаю 203.0.113.7 или 10.0.0.0/8)" ;;
+    esac
+  done
+fi
 sv_plan \
   "ОС:         $OS_PRETTY" \
   "sshd:       порт ${SSHD_PORT}, backend ${SSHD_BACKEND}" \
@@ -170,7 +179,7 @@ else
     sv_ok "пакеты уже установлены: ${PKGS[*]}"
   fi
 fi
-sv_require_cmd fail2ban-client
+if [ "$DRY_RUN" -eq 0 ]; then sv_require_cmd fail2ban-client; fi
 
 # --- конфиги ----------------------------------------------------------------
 TMPD="$(mktemp -d "${TMPDIR:-/tmp}/f2b.XXXXXX")"
