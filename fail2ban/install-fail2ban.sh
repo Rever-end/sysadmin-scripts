@@ -174,7 +174,7 @@ else
     sv_log "ставлю пакеты: ${NEED[*]}"
     sv_run env DEBIAN_FRONTEND=noninteractive apt-get update -qq
     sv_run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${NEED[@]}"
-    sv_note_change "установлены пакеты: ${NEED[*]}"
+    if [ "$DRY_RUN" -eq 0 ]; then sv_note_change "установлены пакеты: ${NEED[*]}"; fi
   else
     sv_ok "пакеты уже установлены: ${PKGS[*]}"
   fi

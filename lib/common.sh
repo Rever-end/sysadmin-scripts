@@ -261,6 +261,7 @@ sv_ensure_block() {
 
   if [ "$DRY_RUN" -eq 1 ]; then
     sv_log "  [dry-run] обновил бы блок [$tag] в $file"
+    sv_note_change "[dry-run] обновил бы блок [$tag] в $file"
     rm -f "$tmp"
     return 0
   fi
@@ -281,6 +282,7 @@ sv_ensure_line() {
   fi
   if [ "$DRY_RUN" -eq 1 ]; then
     sv_log "  [dry-run] добавил бы в $file: $line"
+    sv_note_change "[dry-run] добавил бы в $file: $line"
     return 0
   fi
   sv_backup_file "$file"
@@ -412,7 +414,7 @@ sv_finish() {
     sv_log "  bash ${0} --rollback=${SYSADMIN_TS}"
     sv_log "  или: ${LIB_DIR}/rollback.sh --backup-dir ${BACKUP_DIR}"
   else
-    sv_log "бэкапов не создавалось (менять было нечего)"
+    if [ "$DRY_RUN" -eq 1 ]; then sv_log "в --dry-run бэкапы не создаются - так и задумано"; else sv_log "бэкапов не создавалось (менять было нечего)"; fi
   fi
 
   sv_log "лог:       $LOG_FILE"
@@ -444,6 +446,7 @@ sv_write_file() {
   fi
   if [ "$DRY_RUN" -eq 1 ]; then
     sv_log "  [dry-run] перезаписал бы $file"
+    sv_note_change "[dry-run] перезаписал бы $file"
     return 0
   fi
   sv_backup_file "$file"
