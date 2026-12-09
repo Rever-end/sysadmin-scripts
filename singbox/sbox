@@ -1818,7 +1818,7 @@ sb_cmd_doctor() {
   local fails=0 warns=0 ver limit listen end_date code
   printf '\ndoctor: проверяю узел\n\n'
 
-  if [ -r /etc/os-release ] && . /etc/os-release 2>/dev/null && \( [ "${ID:-}" = "debian" ] || [ "${ID:-}" = "ubuntu" ] \); then
+  if [ -r /etc/os-release ] && . /etc/os-release 2>/dev/null && { [ "${ID:-}" = "debian" ] || [ "${ID:-}" = "ubuntu" ]; }; then
     printf '  [ok]   ОС %s\n' "${PRETTY_NAME:-unknown}"
   else
     printf '  [warn] ОС не Debian/Ubuntu - скрипт рассчитан на них\n'

@@ -24,7 +24,6 @@ MODE="install"
 LOCAL=0
 DRY_RUN=0
 ASSUME_YES=0
-FORCE=0
 NO_MENU=0
 
 # name->path внутри репо
@@ -85,8 +84,7 @@ while [ $# -gt 0 ]; do
     --update) MODE="update"; shift ;;
     --uninstall) MODE="uninstall"; shift ;;
     --local) LOCAL=1; shift ;;
-    # shellcheck disable=SC2034  # --force пока только дублирует -y
-    --force) FORCE=1; ASSUME_YES=1; shift ;;
+    --force) ASSUME_YES=1; shift ;;
     --no-menu) NO_MENU=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -y | --yes) ASSUME_YES=1; shift ;;
