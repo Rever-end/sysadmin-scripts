@@ -34,7 +34,6 @@ SB_CONF_DIR="/etc/sing-box"
 SB_STATE_DIR="${SB_CONF_DIR}/sbox"
 SB_STATE="${SB_STATE_DIR}/state.env"
 SB_EXITS_FILE="${SB_STATE_DIR}/exits.tsv"
-SB_WG_FILE="${SB_STATE_DIR}/wg.tsv"
 SB_CONFIG="${SB_CONF_DIR}/config.json"
 SB_WG_CONF="${SB_STATE_DIR}/wg.conf"
 SB_WG_TAG="wg-out"
@@ -1255,7 +1254,8 @@ sb_nginx_write_vhost() {
 
 sb_nginx_activate() {
   local vhost="$1"
-  local link="/etc/nginx/sites-enabled/$(basename "$vhost")"
+  local link
+  link="/etc/nginx/sites-enabled/$(basename "$vhost")"
   if [ ! -L "$link" ]; then
     sv_run ln -sfn "$vhost" "$link"
     sv_note_change "включён сайт nginx: ${link}"
