@@ -387,14 +387,18 @@ SB_KEYRING="/etc/apt/keyrings/sagernet.asc"
 SB_APTLIST="/etc/apt/sources.list.d/sagernet.list"
 
 sb_ensure_sagernet_repo() {
-  local line
-  if [ ! -f "$SB_KEYRING" ]; then
-    sv_log "добавляю GPG-ключ SagerNet"
-    sv_run_sh "mkdir -p /etc/apt/keyrings && curl -fsSL https://deb.sagernet.org/KEY.gpg -o '${SB_KEYRING}' && chmod 0644 '${SB_KEYRING}'"
+  local line arch
+  arch="$(dpkg --print-architecture)"
+  if [ ! -s "$SB_KEYRING" ]; then
+    sv_log "добавляю GPG-ключ SagerNet (sing-box.app)"
+    sv_run_sh "mkdir -p /etc/apt/keyrings && curl -fsSL https://sing-box.app/gpg.key -o '${SB_KEYRING}' && chmod 0644 '${SB_KEYRING}' && test -s '${SB_KEYRING}'"
+    if [ "$DRY_RUN" -eq 0 ] && [ ! -s "$SB_KEYRING" ]; then
+      sv_die "не удалось скачать ключ SagerNet в ${SB_KEYRING} (проверь сеть/DNS)"
+    fi
   else
     sv_debug "ключ уже есть: $SB_KEYRING"
   fi
-  line="deb [signed-by=${SB_KEYRING}] https://deb.sagernet.org/ * *"
+  line="deb [arch=${arch} signed-by=${SB_KEYRING}] https://deb.sagernet.org/ * *"
   sv_ensure_line "$SB_APTLIST" "$line"
 }
 
