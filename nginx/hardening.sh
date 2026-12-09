@@ -328,12 +328,13 @@ ng_apply() {
   else
     sv_backup_file "$real"
     cat "$tmp" >"$real"
-    rm -f "$tmp"
     sv_note_change "vhost ${name}: tls=${NG_DO_TLS} auth=${NG_AUTH} off=${NG_AUTH_OFF:-нет}"
   fi
 
-  if ! nginx -t >/dev/null 2>&1; then
+  if ! nginx -t 2>/tmp/nginx-t.err; then
     sv_err "nginx -t не прошёл - откатываю"
+    sv_err "битый конфиг сохранён: ${tmp}"
+    sed 's/^/    /' /tmp/nginx-t.err
     local bak
     bak="$(find "${SYSADMIN_BACKUP_ROOT}/${SCRIPT_NAME}" -mindepth 3 -maxdepth 3 -name "$(basename "$real")" 2>/dev/null | sort | tail -1)"
     if [ -n "$bak" ]; then
@@ -377,6 +378,7 @@ ng_apply() {
       fi
     done
   fi
+  rm -f "$tmp"
   sv_finish
 }
 
