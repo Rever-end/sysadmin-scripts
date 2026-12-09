@@ -49,6 +49,9 @@ SB_UUID=""
 SB_REALITY_PRIVATE=""
 SB_REALITY_PUBLIC=""
 SB_SHORT_ID=""
+SB_SHORT_IDS=""
+SB_SID_EMPTY="1"
+SB_FOREIGN=""
 SB_WS_PATH="/ws"
 SB_WS_LISTEN="127.0.0.1"
 SB_WS_PORT="10080"
@@ -61,7 +64,7 @@ SB_DETECTED_CONF=0
 SB_VLESS=0
 SB_INBOUND_TYPE=""
 
-SB_STATE_VARS="SB_ROLE SB_TRANSPORT SB_PORT SB_SNI SB_UUID SB_REALITY_PRIVATE SB_REALITY_PUBLIC SB_SHORT_ID SB_WS_PATH SB_WS_LISTEN SB_WS_PORT SB_DOMAIN SB_EMAIL SB_FP SB_EXIT_NAME SB_WG_INTERFACE"
+SB_STATE_VARS="SB_ROLE SB_TRANSPORT SB_PORT SB_SNI SB_UUID SB_REALITY_PRIVATE SB_REALITY_PUBLIC SB_SHORT_ID SB_SHORT_IDS SB_SID_EMPTY SB_WS_PATH SB_WS_LISTEN SB_WS_PORT SB_DOMAIN SB_EMAIL SB_FP SB_EXIT_NAME SB_WG_INTERFACE"
 
 usage() {
   cat <<'EOF'
@@ -251,8 +254,27 @@ sb_detect() {
       _sb_set SB_SNI "$v"
       v="$(jq -r '.inbounds[0].tls.reality.private_key // empty' "$j")"
       _sb_set SB_REALITY_PRIVATE "$v"
-      v="$(jq -r '.inbounds[0].tls.reality.short_id[0] // empty' "$j")"
-      _sb_set SB_SHORT_ID "$v"
+      local -a _sids=()
+      while IFS= read -r v; do
+        _sids+=("$v")
+      done < <(jq -r '(.inbounds[0].tls.reality.short_id // [])[]?' "$j")
+      if [ "${#_sids[@]}" -gt 0 ]; then
+        SB_SID_EMPTY=0
+        SB_SHORT_IDS=""
+        local _s
+        for _s in "${_sids[@]}"; do
+          if [ -z "$_s" ]; then
+            SB_SID_EMPTY=1
+          else
+            SB_SHORT_IDS="${SB_SHORT_IDS:+$SB_SHORT_IDS }$_s"
+          fi
+        done
+        if [ -n "${_sids[0]}" ]; then
+          SB_SHORT_ID="${_sids[0]}"
+        else
+          SB_SHORT_ID="${SB_SHORT_IDS%% *}"
+        fi
+      fi
     fi
   fi
 
@@ -275,6 +297,12 @@ sb_detect() {
     SB_ROLE="foreign"
   fi
 
+
+  SB_FOREIGN=""
+  if [ "$(jq -r '(.dns // {}) | length' "$j")" != "0" ]; then SB_FOREIGN="$SB_FOREIGN dns"; fi
+  if [ "$(jq -r '(.route.rules // []) | length' "$j")" != "0" ]; then SB_FOREIGN="$SB_FOREIGN route.rules"; fi
+  if [ "$(jq -r '(.experimental // {}) | length' "$j")" != "0" ]; then SB_FOREIGN="$SB_FOREIGN experimental"; fi
+  if [ "$(jq -r '(.inbounds[0].multiplex // {}) | length' "$j")" != "0" ]; then SB_FOREIGN="$SB_FOREIGN multiplex"; fi
   if [ "$SB_TRANSPORT" = "reality" ] && [ -n "$SB_REALITY_PRIVATE" ] && [ -z "$SB_REALITY_PUBLIC" ]; then
     SB_REALITY_PUBLIC="$(sb_reality_pub_from_priv "$SB_REALITY_PRIVATE" || true)"
     if [ -z "$SB_REALITY_PUBLIC" ]; then
@@ -557,6 +585,25 @@ EX_PUB=""
 EX_SID=""
 EX_PATH=""
 
+sb_reality_sids() {
+  local -a list=()
+  local s out="" i
+  if [ "${SB_SID_EMPTY:-1}" = "1" ]; then
+    list+=("")
+  fi
+  for s in $SB_SHORT_IDS; do
+    list+=("$s")
+  done
+  if [ "${#list[@]}" -eq 0 ]; then
+    list+=("")
+  fi
+  for i in "${!list[@]}"; do
+    if [ "$i" -gt 0 ]; then out="$out, "; fi
+    out="$out\"${list[$i]}\""
+  done
+  printf '%s' "$out"
+}
+
 sb_render_inbound() {
   if [ "$SB_TRANSPORT" = "ws" ]; then
     cat <<EOF
@@ -589,7 +636,7 @@ EOF
           "enabled": true,
           "handshake": { "server": "${SB_SNI}", "server_port": 443 },
           "private_key": "${SB_REALITY_PRIVATE}",
-          "short_id": ["${SB_SHORT_ID}"]
+          "short_id": [$(sb_reality_sids)]
         }
       }
     }
@@ -1014,7 +1061,7 @@ sb_cmd_exit() {
       sb_gen_reality
       sv_ok "reality-ключи сгенерированы"
     fi
-    [ -n "$SB_SHORT_ID" ] || SB_SHORT_ID="$(sb_gen_short_id)"
+    if [ -z "$SB_SHORT_ID" ]; then SB_SHORT_ID="$(sb_gen_short_id)"; SB_SHORT_IDS="$SB_SHORT_ID"; SB_SID_EMPTY=0; fi
   fi
 
   if [ "$SB_TRANSPORT" = "ws" ]; then
@@ -1099,6 +1146,12 @@ sb_cmd_relay() {
     sv_die "каталог выходов пуст. Сначала на exit-узле возьми профиль, потом здесь: sbox exits add --paste"
   fi
   sb_read_exit_row "$exit_name" || sv_die "выход '${exit_name}' не найден в ${SB_EXITS_FILE}"
+  if [ -n "$SB_FOREIGN" ]; then
+    sv_warn "в текущем конфиге есть разделы, которые шаблон не сохранит:${SB_FOREIGN}"
+    if ! sv_confirm "Всё равно перегенерировать конфиг?"; then
+      sv_die "отменено пользователем"
+    fi
+  fi
 
   sv_log "проверяю выход ${EX_NAME} (${EX_HOST}:${EX_PORT})"
   if ! err="$(sb_probe_exit "$EX_HOST" "$EX_PORT" "$EX_SNI")"; then
@@ -1149,7 +1202,7 @@ sb_cmd_relay() {
       sb_gen_reality
       sv_ok "reality-ключи для своего входа сгенерированы"
     fi
-    [ -n "$SB_SHORT_ID" ] || SB_SHORT_ID="$(sb_gen_short_id)"
+    if [ -z "$SB_SHORT_ID" ]; then SB_SHORT_ID="$(sb_gen_short_id)"; SB_SHORT_IDS="$SB_SHORT_ID"; SB_SID_EMPTY=0; fi
   fi
 
   sv_plan \
@@ -1676,6 +1729,12 @@ sb_cmd_switch() {
   fi
   [ -n "$exit_name" ] || sv_die "нужен --exit NAME"
   sb_read_exit_row "$exit_name" || sv_die "выход '${exit_name}' не найден в каталоге"
+  if [ -n "$SB_FOREIGN" ]; then
+    sv_warn "в текущем конфиге есть разделы, которые шаблон не сохранит:${SB_FOREIGN}"
+    if ! sv_confirm "Всё равно перегенерировать конфиг?"; then
+      sv_die "отменено пользователем"
+    fi
+  fi
 
   sv_log "проверяю выход ${EX_NAME} (${EX_HOST}:${EX_PORT})"
   if ! err="$(sb_probe_exit "$EX_HOST" "$EX_PORT" "$EX_SNI")"; then
@@ -1694,7 +1753,7 @@ sb_cmd_switch() {
   [ -n "$SB_UUID" ] || SB_UUID="$(sb_gen_uuid)"
   if [ "$SB_TRANSPORT" = "reality" ] && [ -z "$SB_REALITY_PRIVATE" ]; then
     sb_gen_reality
-    [ -n "$SB_SHORT_ID" ] || SB_SHORT_ID="$(sb_gen_short_id)"
+    if [ -z "$SB_SHORT_ID" ]; then SB_SHORT_ID="$(sb_gen_short_id)"; SB_SHORT_IDS="$SB_SHORT_ID"; SB_SID_EMPTY=0; fi
   fi
 
   sv_plan \
