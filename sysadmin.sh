@@ -2,8 +2,9 @@
 # =============================================================================
 # sysadmin.sh - главное меню sysadmin-scripts
 #
-# Одна команда на новом узле: показывает что за машина и что на ней настроить.
-# Инструменты остаются отдельными (sbox, sysadmin-fail2ban), здесь - оглавление.
+# Показывает что за машина и что на ней настроить. Инструменты остаются
+# отдельными командами (sbox, sysadmin-fail2ban), здесь - оглавление.
+# Ctrl-C - выход; 0 - назад/выход.
 # =============================================================================
 set -euo pipefail
 
@@ -26,120 +27,133 @@ NO_MENU=0
 
 usage() {
   cat <<'EOF'
-sysadmin - меню и состояние этого узла.
+sysadmin - состояние узла и меню настроек.
 
-  sysadmin                информация о сервере + меню
-  sysadmin info           только информация о сервере
-  sysadmin --no-menu      без меню (для скриптов)
-  sysadmin -y             передать -y дочерним скриптам
-  sysadmin --dry-run      передать --dry-run дочерним скриптам
-
-Пункты меню вызывают:
-  fail2ban  ->  sysadmin-fail2ban
-  sing-box  ->  sbox
+  sysadmin              инфо о сервере + меню
+  sysadmin info         только инфо
+  sysadmin --no-menu    без меню (для скриптов и Ansible)
+  sysadmin -y           передать -y дочерним скриптам
+  sysadmin --dry-run    передать --dry-run дочерним скриптам
 EOF
   sv_common_help
 }
 
-sa_kv() {
-  local key="$1" val="$2" pad
-  pad=$((13 - ${#key}))
-  if [ "$pad" -lt 1 ]; then pad=1; fi
-  printf '  %s%*s%s\n' "$key" "$pad" "" "$val"
+# --- утилиты вывода ---------------------------------------------------------
+sa_pad() {
+  local text="$1" width="$2" pad
+  pad=$((width - ${#text}))
+  if [ "$pad" -lt 0 ]; then pad=0; fi
+  printf '%s%*s' "$text" "$pad" ""
 }
 
-sa_uptime() {
-  local up
-  up="$(uptime -p 2>/dev/null || true)"
-  printf '%s' "${up#up }"
+sa_badge() {
+  local text="$1" kind="${2:-dim}" color="$C_DIM"
+  case "$kind" in
+    ok) color="$C_GREEN" ;;
+    warn) color="$C_YELLOW" ;;
+    err) color="$C_RED" ;;
+  esac
+  printf '%s%s%s' "$color" "$text" "$C_RESET"
 }
 
+sa_line() {
+  local num="$1" name="$2" desc="$3" state="$4" kind="$5"
+  printf '  %s%s%s) %s %s %s\n' "$C_CYAN" "$num" "$C_RESET" \
+    "$(sa_pad "$name" 12)" "$(sa_pad "$desc" 40)" "$(sa_badge "$state" "$kind")"
+}
+
+# --- инфо о сервере ---------------------------------------------------------
 sa_ip() {
-  local ip
-  ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i == "src") { print $(i + 1); exit } }')"
-  printf '%s' "${ip:-?}"
+  ip -4 route get 1.1.1.1 2>/dev/null |
+    awk '{ for (i = 1; i <= NF; i++) if ($i == "src") { print $(i + 1); exit } }'
 }
 
 sa_info() {
-  local os kernel cpu ram disk
+  local os kernel cpu ram disk up ver
   os="$(. /etc/os-release 2>/dev/null && printf '%s' "${PRETTY_NAME:-unknown}")"
   kernel="$(uname -r 2>/dev/null || echo '?')"
   cpu="$(nproc 2>/dev/null || echo '?') vCPU"
   ram="$(awk '/^MemTotal/ { t = $2 } /^MemAvailable/ { a = $2 } END { printf "%.1f GiB (свободно %.1f GiB)", t / 1048576, a / 1048576 }' /proc/meminfo)"
-  disk="$(df -h / 2>/dev/null | awk 'NR == 2 { printf "%s занято из %s (%s)", $3, $2, $5 }')"
+  disk="$(df -h / 2>/dev/null | awk 'NR == 2 { printf "%s из %s (%s)", $3, $2, $5 }')"
+  up="$(uptime -p 2>/dev/null || true)"
 
-  printf '\n'
-  sa_kv "узел" "$(hostname 2>/dev/null || echo '?') · ${os}"
-  sa_kv "ядро" "$kernel"
-  sa_kv "cpu" "$cpu"
-  sa_kv "память" "$ram"
-  sa_kv "диск" "$disk"
-  sa_kv "адрес" "$(sa_ip)"
-  sa_kv "uptime" "$(sa_uptime)"
-  if [ -f /opt/sysadmin-scripts/.git/HEAD ]; then
-    local ver
-    ver="$(git -C /opt/sysadmin-scripts rev-parse --short HEAD 2>/dev/null || echo '?')"
-    sa_kv "скрипты" "версия ${ver} (/opt/sysadmin-scripts)"
+  sv_rule
+  printf ' %s%s%s\n' "$C_BOLD" "$(hostname 2>/dev/null || echo '?')" "$C_RESET"
+  sv_rule
+  sv_kv "ос" "$os"
+  sv_kv "ядро" "$kernel"
+  sv_kv "cpu" "$cpu"
+  sv_kv "память" "$ram"
+  sv_kv "диск" "$disk"
+  sv_kv "адрес" "$(sa_ip || echo '?')"
+  sv_kv "uptime" "${up#up }"
+  if [ -d /opt/sysadmin-scripts/.git ]; then
+    ver="$(git -C /opt/sysadmin-scripts rev-parse --short HEAD 2>/dev/null || true)"
+    sv_kv "скрипты" "${ver:-?} (/opt/sysadmin-scripts)"
   fi
-  printf '\n'
+  sv_rule
 }
 
-sa_fail2ban_state() {
+# --- состояния --------------------------------------------------------------
+sa_fail2ban() {
   if ! command -v fail2ban-client >/dev/null 2>&1; then
-    printf 'не установлен'
+    printf 'не установлен|dim'
     return 0
   fi
   if ! systemctl is-active --quiet fail2ban 2>/dev/null; then
-    printf 'установлен, не запущен'
+    printf 'установлен, не запущен|warn'
     return 0
   fi
   local jails
   jails="$(fail2ban-client status 2>/dev/null | awk -F'\t' '/Jail list/ { print $2 }' | tr ',' ' ' | wc -w | tr -d ' ')"
-  printf 'active, джейлов: %s' "${jails:-?}"
+  printf 'active, джейлов: %s|ok' "${jails:-?}"
 }
 
-sa_sbox_state() {
+sa_singbox() {
   if ! command -v sing-box >/dev/null 2>&1; then
-    printf 'sing-box не установлен'
+    printf 'не установлен|dim'
     return 0
   fi
   if [ ! -f /etc/sing-box/config.json ]; then
-    printf 'установлен, не настроен'
+    printf 'установлен, не настроен|warn'
     return 0
   fi
-  local role transport
+  local role="exit" transport="reality" state
+  state="$(systemctl is-active sing-box 2>/dev/null || echo 'не запущен')"
   if command -v jq >/dev/null 2>&1; then
-    transport="$(jq -r '.inbounds[0].transport.type // "tcp"' /etc/sing-box/config.json 2>/dev/null || echo '?')"
-    if [ "$transport" = "ws" ]; then
-      transport="ws"
+    if jq -e '[.inbounds[]? | select(.type == "vless")] | length > 0' /etc/sing-box/config.json >/dev/null 2>&1; then
+      if jq -e '[.outbounds[]? | select(.type == "vless")] | length > 0' /etc/sing-box/config.json >/dev/null 2>&1; then
+        role="relay"
+      fi
+      if [ "$(jq -r '.inbounds[]? | select(.type == "vless") | .transport.type // "tcp"' /etc/sing-box/config.json 2>/dev/null | head -1)" = "ws" ]; then
+        transport="ws"
+      fi
     else
-      transport="reality"
+      role="чужой конфиг"
     fi
-    if jq -e '[.outbounds[]? | select(.type == "vless")] | length > 0' /etc/sing-box/config.json >/dev/null 2>&1; then
-      role="relay"
-    else
-      role="exit"
-    fi
-    printf '%s/%s, %s' "$role" "$transport" "$(systemctl is-active sing-box 2>/dev/null || echo 'не запущен')"
+  fi
+  if [ "$state" = "active" ]; then
+    printf '%s/%s, active|ok' "$role" "$transport"
   else
-    printf 'настроен (нужен jq для подробностей)'
+    printf '%s/%s, %s|warn' "$role" "$transport" "$state"
   fi
 }
 
 sa_diag() {
-  printf '\n--- сервисы с ошибками:\n'
+  sv_head "диагностика"
+  printf 'сервисы с ошибками:\n'
   systemctl --failed --no-pager 2>/dev/null | head -10 || true
-  printf '\n--- слушающие порты:\n'
+  printf '\nслушающие порты:\n'
   ss -ltnH 2>/dev/null | awk '{ print "  " $4 }' | sort -u | head -15 || true
-  printf '\n--- fail2ban:\n'
+  printf '\nfail2ban:\n'
   if command -v fail2ban-client >/dev/null 2>&1; then
     fail2ban-client status 2>/dev/null | tail -3 || printf '  не отвечает\n'
   else
     printf '  не установлен\n'
   fi
-  printf '\n--- sing-box:\n'
+  sv_head "sing-box"
   if command -v sbox >/dev/null 2>&1; then
-    sbox status 2>/dev/null | head -14 || printf '  sbox не отвечает\n'
+    sbox status 2>/dev/null | head -16 || printf '  sbox не отвечает\n'
   else
     printf '  sbox нет\n'
   fi
@@ -150,7 +164,7 @@ sa_call() {
   local bin="$1"
   shift
   if [ ! -x "${BIN_DIR}/${bin}" ]; then
-    sv_err "не найдена команда ${BIN_DIR}/${bin} (переустанови: bootstrap.sh --local)"
+    sv_err "нет команды ${BIN_DIR}/${bin} (переустанови: bootstrap.sh --local)"
     return 1
   fi
   if [ "${#SA_ARGS[@]}" -gt 0 ]; then
@@ -160,43 +174,52 @@ sa_call() {
   fi
 }
 
+# --- меню -------------------------------------------------------------------
 sa_menu() {
-  local ch
+  local ch fb fb_kind sb sb_kind
   while :; do
-    printf 'что настраиваем на этом узле?\n'
-    printf '  1) fail2ban          защита SSH, recidive, ротация логов       [%s]\n' "$(sa_fail2ban_state)"
-    printf '  2) sing-box туннель  выход / посредник / переключение выхода   [%s]\n' "$(sa_sbox_state)"
-    printf '  3) wireguard         ещё не написан\n'
-    printf '  4) nginx hardening   ещё не написан\n'
-    printf '  5) бэкап конфигов    ещё не написан\n'
-    printf '  6) диагностика узла\n'
-    printf '  0) выход\n'
-    printf 'выбор [0]: '
+    fb="$(sa_fail2ban)"
+    fb_kind="${fb#*|}"
+    fb="${fb%|*}"
+    sb="$(sa_singbox)"
+    sb_kind="${sb#*|}"
+    sb="${sb%|*}"
+
+    sv_head "что настраиваем"
+    sa_line 1 "fail2ban" "защита SSH, recidive, ротация логов" "$fb" "$fb_kind"
+    sa_line 2 "туннель" "sing-box: выход, посредник, переключение" "$sb" "$sb_kind"
+    sa_line 3 "wireguard" "маршруты к SIP и пиры" "ещё не написан" "dim"
+    sa_line 4 "nginx" "TLS, mTLS, basic auth" "ещё не написан" "dim"
+    sa_line 5 "бэкап" "сбор конфигов со всех узлов" "ещё не написан" "dim"
+    sa_line 6 "диагностика" "порты, сервисы, ошибки" "" "dim"
+    sa_line 0 "выход" "" "" "dim"
+    printf '\nвыбор [0]: '
+
     if ! read -r ch; then
+      printf '\n'
       return 0
     fi
     case "${ch:-0}" in
       1) sa_call sysadmin-fail2ban ;;
       2) sa_call sbox ;;
-      3 | 4 | 5) printf '  этот скрипт ещё не написан, будет позже\n' ;;
+      3 | 4 | 5) sv_warn "этот скрипт ещё не написан" ;;
       6) sa_diag ;;
       0 | q | Q) return 0 ;;
-      *) printf '  нет такого пункта\n' ;;
+      *) sv_warn "нет такого пункта" ;;
     esac
-    printf '\n'
   done
 }
 
-# --- разбор своих флагов ----------------------------------------------------
+# --- разбор флагов ----------------------------------------------------------
 while [ "$#" -gt 0 ]; do
   case "${1:-}" in
     -h | --help) usage; exit 0 ;;
+    info) sa_info; exit 0 ;;
     --no-menu) NO_MENU=1; shift ;;
     --dry-run | --no-dry-run | -y | --yes | --non-interactive | --batch | --interactive | --debug)
       SA_ARGS+=("$1")
       shift
       ;;
-    info) sa_info; exit 0 ;;
     *) sv_die "неизвестный флаг: $1 (см. --help)" ;;
   esac
 done

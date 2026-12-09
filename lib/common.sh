@@ -45,17 +45,17 @@ sv_log() {
 
 sv_ok() {
   _sv_wlog "[$(_sv_ts)] OK    $*"
-  printf '  ok    %s\n' "$*"
+  printf '  %sok%s    %s\n' "$C_GREEN" "$C_RESET" "$*"
 }
 
 sv_warn() {
   _sv_wlog "[$(_sv_ts)] WARN  $*"
-  printf '  warn  %s\n' "$*" >&2
+  printf '  %swarn%s  %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2
 }
 
 sv_err() {
   _sv_wlog "[$(_sv_ts)] ERROR $*"
-  printf '  error %s\n' "$*" >&2
+  printf '  %serr%s   %s\n' "$C_RED" "$C_RESET" "$*" >&2
 }
 
 sv_debug() {
@@ -464,3 +464,45 @@ sv_write_file() {
   sv_note_change "перезаписан $file"
   return 0
 }
+
+# --- цвета (только в терминале; NO_COLOR=1 отключает) -----------------------
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_RESET=$'\033[0m'
+  C_DIM=$'\033[2m'
+  C_BOLD=$'\033[1m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_RED=$'\033[31m'
+  C_CYAN=$'\033[36m'
+else
+  C_RESET=""
+  C_DIM=""
+  C_BOLD=""
+  C_GREEN=""
+  C_YELLOW=""
+  C_RED=""
+  C_CYAN=""
+fi
+
+sv_head() {
+  printf '\n%s%s%s\n' "$C_BOLD" "$*" "$C_RESET"
+}
+
+sv_rule() {
+  local line
+  printf -v line '%s' "$(printf '─%.0s' {1..58})"
+  printf '%s%s%s\n' "$C_DIM" "$line" "$C_RESET"
+}
+
+# Строка "ключ   значение" с выравниванием по символам (не по байтам).
+sv_kv() {
+  local key="$1" val="${2:-}" pad
+  pad=$((14 - ${#key}))
+  if [ "$pad" -lt 1 ]; then pad=1; fi
+  printf '  %s%s%s%*s%s\n' "$C_DIM" "$key" "$C_RESET" "$pad" "" "$val"
+}
+
+sv_item() {
+  printf '  %s%s)%s %s\n' "$C_CYAN" "$1" "$C_RESET" "$2"
+}
+
