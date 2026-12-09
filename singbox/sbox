@@ -2051,6 +2051,12 @@ sb_cmd_wg() {
           ;;
       esac
 
+      if [ "$DRY_RUN" -eq 1 ]; then
+        sv_log "  [dry-run] проверил бы и сохранил ${SB_WG_CONF}"
+        rm -f "$tmp"
+        return 0
+      fi
+
       if [ ! -t 0 ] && [ "$ASSUME_YES" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
         sv_die "ввод не с терминала: добавь -y, чтобы применить без подтверждения"
       fi
@@ -2058,11 +2064,6 @@ sb_cmd_wg() {
       if ! sv_confirm "Добавить и применить?"; then
         rm -f "$tmp"
         sv_die "отменено пользователем"
-      fi
-      if [ "$DRY_RUN" -eq 1 ]; then
-        sv_log "  [dry-run] сохранил бы ${SB_WG_CONF} и перегенерировал конфиг"
-        rm -f "$tmp"
-        return 0
       fi
 
       mkdir -p "$SB_STATE_DIR"
