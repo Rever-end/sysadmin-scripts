@@ -1,0 +1,41 @@
+name: lint
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: установка линтеров
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y shellcheck
+          curl -fsSL https://github.com/mvdan/sh/releases/download/v3.8.0/shfmt_v3.8.0_linux_amd64 \
+            -o /usr/local/bin/shfmt
+          chmod +x /usr/local/bin/shfmt
+
+      - name: список скриптов
+        id: files
+        run: |
+          files=$(git ls-files '*.sh' 'singbox/sbox' | while read -r f; do
+            [ -s "$f" ] && printf '%s ' "$f"
+          done)
+          echo "list=$files" >> "$GITHUB_OUTPUT"
+
+      - name: bash -n
+        run: |
+          for f in ${{ steps.files.outputs.list }}; do
+            bash -n "$f" && echo "ok $f"
+          done
+
+      - name: shellcheck
+        if: steps.files.outputs.list != ''
+        run: shellcheck -x -S warning ${{ steps.files.outputs.list }}
+
+      - name: shfmt
+        if: steps.files.outputs.list != ''
+        run: shfmt -d -i 2 -ci ${{ steps.files.outputs.list }}

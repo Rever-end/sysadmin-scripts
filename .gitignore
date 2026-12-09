@@ -1,0 +1,4 @@
+inventory*
+hosts.local*
+*.local
+*.bak.*
