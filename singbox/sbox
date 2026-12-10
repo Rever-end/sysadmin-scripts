@@ -1034,7 +1034,11 @@ sb_cmd_exit() {
     SB_DOMAIN="$domain"
     SB_SNI="$domain"
     if [ -z "$path" ]; then
-      path="/ws-$(openssl rand -hex 6)"
+      if [ -n "$SB_WS_PATH" ] && [ "$SB_WS_PATH" != "/ws" ]; then
+        path="$SB_WS_PATH"
+      else
+        path="/ws-$(openssl rand -hex 6)"
+      fi
       if sv_is_interactive; then
         sv_ask path "путь websocket (это часть секрета, можно свой)" "$path"
       fi
@@ -1055,7 +1059,10 @@ sb_cmd_exit() {
     sb_preflight_port "$SB_PORT"
   fi
 
-  [ -n "$SB_UUID" ] || SB_UUID="$(sb_gen_uuid)"
+  if [ -z "$SB_UUID" ]; then
+    SB_UUID="$(sb_gen_uuid)"
+    sv_warn "uuid сгенерирован новый - клиентам потребуется новый профиль"
+  fi
   if [ "$SB_TRANSPORT" = "reality" ]; then
     if [ -z "$SB_REALITY_PRIVATE" ] || [ -z "$SB_REALITY_PUBLIC" ]; then
       sb_gen_reality
