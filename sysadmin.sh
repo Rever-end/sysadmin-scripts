@@ -74,6 +74,15 @@ sa_ip() {
 }
 
 # Модель CPU, сокеты/ядра/потоки и частота — проверить, что хостер не подсунул другое.
+sa_plural() {
+  local n="$1" one="$2" few="$3" many="$4"
+  case "$n" in
+    1) printf '%s %s' "$n" "$one" ;;
+    2 | 3 | 4) printf '%s %s' "$n" "$few" ;;
+    *) printf '%s %s' "$n" "$many" ;;
+  esac
+}
+
 sa_cpu() {
   local model sockets cores threads vcpu mhz hyp
   vcpu="$(nproc 2>/dev/null || echo '?')"
@@ -91,9 +100,9 @@ sa_cpu() {
   printf '%s' "${model:-?}"
   if [ -n "$sockets" ] && [ -n "$cores" ] && [ -n "$threads" ]; then
     if [ "$sockets" = "1" ]; then
-      printf ' · %s ядер × %s потоков' "$cores" "$threads"
+      printf ' · 1 сокет × %s × %s' "$(sa_plural "$cores" ядро ядра ядер)" "$(sa_plural "$threads" поток потока потоков)"
     else
-      printf ' · %s сокета × %s ядер × %s потоков' "$sockets" "$cores" "$threads"
+      printf ' · %s сокетов × %s × %s' "$sockets" "$(sa_plural "$cores" ядро ядра ядер)" "$(sa_plural "$threads" поток потока потоков)"
     fi
   fi
   printf ' = %s vCPU' "$vcpu"
@@ -105,11 +114,12 @@ sa_cpu() {
   fi
 }
 
+
 sa_info() {
   local os kernel cpu ram disk up ver
   os="$(. /etc/os-release 2>/dev/null && printf '%s' "${PRETTY_NAME:-unknown}")"
   kernel="$(uname -r 2>/dev/null || echo '?')"
-  cpu="$(nproc 2>/dev/null || echo '?') vCPU"
+  cpu="$(sa_cpu)"
   ram="$(awk '/^MemTotal/ { t = $2 } /^MemAvailable/ { a = $2 } END { printf "%.1f GiB (свободно %.1f GiB)", t / 1048576, a / 1048576 }' /proc/meminfo)"
   disk="$(df -h / 2>/dev/null | awk 'NR == 2 { printf "%s из %s (%s)", $3, $2, $5 }')"
   up="$(uptime -p 2>/dev/null || true)"
