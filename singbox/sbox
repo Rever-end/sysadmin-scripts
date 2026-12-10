@@ -2079,10 +2079,17 @@ sb_wg_apply() {
 }
 
 sb_cmd_wg() {
-  local sub="${1:-status}"
+  local sub="${1:-menu}"
   if [ "$#" -gt 0 ]; then shift; fi
 
   case "$sub" in
+    menu)
+      if [ -t 0 ]; then
+        sb_cmd_wg_menu
+      else
+        sb_cmd_wg status
+      fi
+      ;;
     status | list)
       if ! sb_wg_have; then
         sv_head "wireguard"
@@ -2291,7 +2298,7 @@ sb_wizard() {
         fi
         ;;
       6)
-        sb_cmd_wg status
+        sb_cmd_wg_menu
         printf '  команды: sbox wg add | status | del\n\n'
         ;;
       7) sb_cmd_doctor ;;
@@ -2380,6 +2387,28 @@ sb_cmd_selftest() {
   rm -rf "$tmpd"
   return 1
 }
+sb_cmd_wg_menu() {
+  local ch
+  while :; do
+    sv_head "wireguard"
+    printf '  1) статус\n'
+    printf '  2) добавить из готового конфига\n'
+    printf '  3) удалить из sing-box\n'
+    printf '  0) назад\n'
+    printf 'выбор [0]: '
+    if ! read -r ch; then
+      return 0
+    fi
+    case "${ch:-0}" in
+      1) sb_cmd_wg status ;;
+      2) sb_cmd_wg add ;;
+      3) sb_cmd_wg del ;;
+      0 | q | Q) return 0 ;;
+      *) sv_warn "нет такого пункта" ;;
+    esac
+  done
+}
+
 # --- dispatch ---------------------------------------------------------------
 case "$cmd" in
   "" ) sb_wizard ;;
