@@ -301,6 +301,14 @@ sv_ensure_line() {
 }
 
 # --- ввод -------------------------------------------------------------------
+
+# Чтение строки с обрезкой CR (вставка из Windows/Telegram приносит \r).
+_sv_read() {
+  local __v="$1" __line=""
+  IFS= read -r __line || __line=""
+  __line="${__line%$'\r'}"
+  printf -v "$__v" '%s' "$__line"
+}
 sv_is_interactive() {
   [ "$NONINTERACTIVE" -eq 0 ] && [ -t 0 ]
 }
@@ -313,7 +321,7 @@ sv_ask() {
     return 0
   fi
   printf '%s [%s]: ' "$__prompt" "$__default"
-  IFS= read -r __answer || __answer=""
+  _sv_read __answer
   if [ -z "$__answer" ]; then
     __answer="$__default"
   fi
@@ -330,7 +338,7 @@ sv_ask_yn() {
   fi
   while :; do
     printf '%s (y/n) [%s]: ' "$prompt" "$default"
-    IFS= read -r answer || answer=""
+    _sv_read answer
     if [ -z "$answer" ]; then
       answer="$default"
     fi
@@ -362,7 +370,7 @@ sv_ask_choice() {
   done
   while :; do
     printf 'выбор [%s]: ' "$default_label"
-    IFS= read -r answer || answer=""
+    _sv_read answer
     if [ -z "$answer" ]; then
       answer="$__default"
     fi

@@ -1487,7 +1487,7 @@ sb_cmd_exits() {
     if [ -t 0 ]; then
       printf 'вставь профиль sbox://v1?... и нажми Enter:\n> ' >&2
     fi
-    IFS= read -r profile || true
+    _sv_read profile
     [ -n "$profile" ] || sv_die "пустой ввод"
     sb_parse_profile "$profile"
     name="$P_NAME"
@@ -2133,6 +2133,7 @@ sb_cmd_wg() {
         printf 'закончить: строка с точкой и Enter, либо Ctrl-D\n\n' >&2
         fi
         while IFS= read -r line; do
+          line="${line%$'\r'}"
           [ "$line" = "." ] && break
           printf '%s\n' "$line" >>"$tmp"
         done
