@@ -73,6 +73,38 @@ sa_ip() {
     awk '{ for (i = 1; i <= NF; i++) if ($i == "src") { print $(i + 1); exit } }'
 }
 
+# Модель CPU, сокеты/ядра/потоки и частота — проверить, что хостер не подсунул другое.
+sa_cpu() {
+  local model sockets cores threads vcpu mhz hyp
+  vcpu="$(nproc 2>/dev/null || echo '?')"
+  if ! command -v lscpu >/dev/null 2>&1; then
+    printf '%s vCPU' "$vcpu"
+    return 0
+  fi
+  model="$(lscpu 2>/dev/null | awk -F': +' '/^Model name/{print $2; exit}')"
+  sockets="$(lscpu 2>/dev/null | awk -F': +' '/^Socket\(s\)/{print $2; exit}')"
+  cores="$(lscpu 2>/dev/null | awk -F': +' '/^Core\(s\) per socket/{print $2; exit}')"
+  threads="$(lscpu 2>/dev/null | awk -F': +' '/^Thread\(s\) per core/{print $2; exit}')"
+  mhz="$(lscpu 2>/dev/null | awk -F': +' '/^CPU max MHz/{print int($2); exit}')"
+  hyp="$(lscpu 2>/dev/null | awk -F': +' '/^Hypervisor vendor/{print $2; exit}')"
+
+  printf '%s' "${model:-?}"
+  if [ -n "$sockets" ] && [ -n "$cores" ] && [ -n "$threads" ]; then
+    if [ "$sockets" = "1" ]; then
+      printf ' · %s ядер × %s потоков' "$cores" "$threads"
+    else
+      printf ' · %s сокета × %s ядер × %s потоков' "$sockets" "$cores" "$threads"
+    fi
+  fi
+  printf ' = %s vCPU' "$vcpu"
+  if [ -n "$mhz" ]; then
+    printf ' · %s MHz' "$mhz"
+  fi
+  if [ -n "$hyp" ]; then
+    printf ' · %s' "$hyp"
+  fi
+}
+
 sa_info() {
   local os kernel cpu ram disk up ver
   os="$(. /etc/os-release 2>/dev/null && printf '%s' "${PRETTY_NAME:-unknown}")"
