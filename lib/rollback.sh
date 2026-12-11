@@ -90,6 +90,7 @@ sv_log "бэкап-источник: $SRC_DIR"
 
 print_manifest() {
   local src bak sum
+  local seen=""
   while IFS="$(printf '\t')" read -r src bak sum; do
     case "$src" in '' | '#'*) continue ;; esac
     if [ -f "$bak" ]; then
@@ -107,7 +108,6 @@ print_manifest() {
 if [ "$LIST_ONLY" -eq 1 ]; then
   sv_log "что будет восстановлено:"
   print_manifest
-  sv_finish
   exit 0
 fi
 

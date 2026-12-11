@@ -222,6 +222,10 @@ sv_backup_file() {
   fi
 
   sv_backup_init
+  if [ -f "$MANIFEST" ] && awk -F'\t' -v p="$src" '$1 == p { f = 1 } END { exit(f ? 0 : 1) }' "$MANIFEST"; then
+    sv_debug "уже в бэкапе этого запуска: $src"
+    return 0
+  fi
   local rel="${src#/}"
   local dst="${BACKUP_DIR}/files/${rel}"
   mkdir -p "$(dirname -- "$dst")"
@@ -454,6 +458,10 @@ sv_service_depends() {
     return 0
   fi
   sv_backup_init
+  if [ -f "$MANIFEST" ] && awk -F'\t' -v p="$src" '$1 == p { f = 1 } END { exit(f ? 0 : 1) }' "$MANIFEST"; then
+    sv_debug "уже в бэкапе этого запуска: $src"
+    return 0
+  fi
   printf '%s\n' "$svc" >>"${BACKUP_DIR}/services.txt"
   sort -u -o "${BACKUP_DIR}/services.txt" "${BACKUP_DIR}/services.txt"
 }
