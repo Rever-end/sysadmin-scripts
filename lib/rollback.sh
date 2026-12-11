@@ -10,10 +10,21 @@
 # =============================================================================
 set -euo pipefail
 
-LIB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=lib/common.sh
-. "${LIB_DIR}/common.sh"
-
+SELF_PATH="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+  SELF_PATH="$(readlink -f "$SELF_PATH")"
+fi
+LIB_DIR="$(cd -- "$(dirname -- "$SELF_PATH")" && pwd)"
+if [ -f "${LIB_DIR}/common.sh" ]; then
+  # shellcheck source=lib/common.sh
+  . "${LIB_DIR}/common.sh"
+elif [ -f /usr/local/lib/sysadmin/common.sh ]; then
+  # shellcheck source=/dev/null
+  . /usr/local/lib/sysadmin/common.sh
+else
+  echo "не найден lib/common.sh" >&2
+  exit 1
+fi
 usage() {
   cat <<'EOF'
 Откат по манифесту бэкапа sysadmin-scripts.
