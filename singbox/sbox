@@ -1705,12 +1705,13 @@ sb_cmd_exits() {
 }
 
 sb_cmd_exits_menu() {
-  local ch name
+  local ch name first
   while :; do
     sv_head "каталог выходов"
     printf '  1) список\n'
     printf '  2) добавить вставкой профиля (sbox://v1?...)\n'
-    printf '  3) удалить выход\n'
+    printf '  3) проверить выход (пройти через него в интернет)\n'
+    printf '  4) удалить выход\n'
     printf '  0) назад\n'
     printf 'выбор [0]: '
     if ! read -r ch; then
@@ -1720,6 +1721,15 @@ sb_cmd_exits_menu() {
       1) sb_cmd_exits list ;;
       2) sb_cmd_exits paste ;;
       3)
+        sb_cmd_exits list
+        first="$(awk -F'\t' 'NF && $1 !~ /^#/ { print $1; exit }' "$SB_EXITS_FILE" 2>/dev/null || true)"
+        name=""
+        sv_ask name "какой выход проверить" "${first:-}"
+        if [ -n "$name" ]; then
+          sb_exit_test "$name" || sv_warn "выход не прошёл проверку"
+        fi
+        ;;
+      4)
         sb_cmd_exits list
         printf 'имя выхода для удаления: '
         if read -r name && [ -n "$name" ]; then
