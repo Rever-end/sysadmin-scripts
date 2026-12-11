@@ -90,9 +90,13 @@ sv_log "бэкап-источник: $SRC_DIR"
 
 print_manifest() {
   local src bak sum
-  local seen=""
+  local -A seen=()
   while IFS="$(printf '\t')" read -r src bak sum; do
     case "$src" in '' | '#'*) continue ;; esac
+    if [ -n "${seen[$src]:-}" ]; then
+      continue
+    fi
+    seen["$src"]=1
     if [ -f "$bak" ]; then
       printf '  ok    %s\n' "$src"
     else
