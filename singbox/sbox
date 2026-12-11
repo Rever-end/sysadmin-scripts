@@ -1265,6 +1265,7 @@ sb_cmd_relay() {
     "вход остаётся тот же"
   if ! sv_confirm "Подключаем выход?"; then
     sv_warn "узел остался в режиме exit"
+    sv_log "продолжить позже: sbox switch --exit ${EX_NAME}"
     return 0
   fi
 
