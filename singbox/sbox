@@ -1138,6 +1138,10 @@ sb_cmd_relay() {
   sv_init "sbox"
   sb_state_load
   sb_detect
+  if ! command -v "$SB_BIN" >/dev/null 2>&1; then
+    sv_log "sing-box не установлен - ставлю"
+    sb_cmd_install
+  fi
 
   if [ "$SB_DETECTED_CONF" -eq 1 ] && [ "$SB_VLESS" -eq 1 ]; then
     default_transport="$SB_TRANSPORT"
