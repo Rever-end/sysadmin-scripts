@@ -1587,6 +1587,10 @@ sb_cmd_exits() {
       sb_uri_from_row
       return 0
       ;;
+    test)
+      sb_exit_test "${1:?нужно имя выхода}"
+      return 0
+      ;;
     del)
       name="${1:-}"
       sb_exits_ensure_file
@@ -2171,6 +2175,8 @@ sb_cmd_doctor() {
     fi
   fi
 
+  sb_stuck_check
+
   if [ "$SB_ROLE" = "relay" ] && [ -n "$EX_HOST" ]; then
     if sb_probe_exit "$EX_HOST" "$EX_PORT" "$EX_SNI" >/dev/null 2>&1; then
       printf '  [ok]   выход %s (%s:%s) достижим\n' "$EX_NAME" "$EX_HOST" "$EX_PORT"
@@ -2535,6 +2541,76 @@ sb_cmd_wg_menu() {
       *) sv_warn "нет такого пункта" ;;
     esac
   done
+}
+
+# Проверка выхода по-настоящему: временный клиент идёт через него в интернет.
+sb_exit_test() {
+  local name="$1" port="11082" tmpd code pid
+  local url="https://cp.cloudflare.com/generate_204"
+  sb_read_exit_row "$name" || sv_die "выход '${name}' не найден в ${SB_EXITS_FILE}"
+  sb_require_bin
+  sv_head "проверка выхода ${EX_NAME} (${EX_HOST}:${EX_PORT}, ${EX_TRANSPORT})"
+  while [ -n "$(sb_port_owner "$port")" ]; do
+    port=$((port + 1))
+  done
+  tmpd="$(mktemp -d "${TMPDIR:-/tmp}/sbox-exittest.XXXXXX")"
+  {
+    printf '{\n'
+    printf '  "log": { "level": "error", "timestamp": true },\n'
+    printf '  "inbounds": [{ "type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": %s }],\n' "$port"
+    printf '  "outbounds": [\n'
+    sb_render_outbound
+    printf '    { "type": "direct", "tag": "direct" }\n'
+    printf '  ]\n'
+    printf '}\n'
+  } >"$tmpd/client.json"
+
+  if ! "$SB_BIN" check -c "$tmpd/client.json" >/dev/null 2>&1; then
+    sv_err "клиентский конфиг невалиден:"
+    sed 's/^/    /' "$tmpd/client.json"
+    rm -rf "$tmpd"
+    return 1
+  fi
+
+  "$SB_BIN" run -c "$tmpd/client.json" >"$tmpd/log" 2>&1 &
+  pid=$!
+  sleep 2
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 --socks5-hostname "127.0.0.1:${port}" "$url" 2>/dev/null || true)"
+  kill "$pid" >/dev/null 2>&1 || true
+  wait "$pid" >/dev/null 2>&1 || true
+
+  if [ "$code" = "204" ] || [ "$code" = "200" ]; then
+    sv_ok "выход работает: HTTP ${code}"
+    rm -rf "$tmpd"
+    return 0
+  fi
+  sv_err "выход НЕ работает (код '${code:-нет ответа}')"
+  tail -10 "$tmpd/log" | sed 's/^/    /' || true
+  rm -rf "$tmpd"
+  return 1
+}
+
+# Залипание: клиенты стучатся, а трафик к выходу не уходит.
+sb_stuck_check() {
+  [ "$SB_ROLE" = "relay" ] || return 0
+  [ -n "${SB_EXIT_NAME:-}" ] || return 0
+  sb_read_exit_row "$SB_EXIT_NAME" 2>/dev/null || return 0
+  local inport in_count out_ip out_count
+  if [ "$SB_TRANSPORT" = "ws" ]; then
+    inport="$SB_WS_PORT"
+  else
+    inport="$SB_PORT"
+  fi
+  in_count="$(ss -tnH state established "( sport = :${inport} )" 2>/dev/null | wc -l | tr -d ' ')"
+  out_ip="$(getent ahostsv4 "$EX_HOST" 2>/dev/null | awk '{print $1; exit}')"
+  [ -n "$out_ip" ] || out_ip="$EX_HOST"
+  out_count="$(ss -tnH state established "( dport = :${EX_PORT} )" 2>/dev/null | grep -c "$out_ip" || true)"
+  if [ "${in_count:-0}" -ge 20 ] && [ "${out_count:-0}" -eq 0 ]; then
+    printf '  [fail] залипание: входящих %s, исходящих к выходу 0 - нужен restart sing-box\n' "$in_count"
+    fails=$((fails + 1))
+  else
+    printf '  [ok]   трафик: входящих %s, исходящих к %s: %s\n' "$in_count" "$EX_HOST" "$out_count"
+  fi
 }
 
 # --- dispatch ---------------------------------------------------------------
