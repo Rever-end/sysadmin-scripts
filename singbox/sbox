@@ -1116,7 +1116,8 @@ sb_cmd_exit() {
 
 # --- sbox relay -------------------------------------------------------------
 sb_cmd_relay() {
-  local exit_name="" transport="" port="" sni="" domain="" path="" listen_addr="" ws_port="" tmp default_transport="reality"
+  local exit_name="" transport="" port="" sni="" domain="" path="" listen_addr="" ws_port="" tmp err
+  local default_transport="reality"
   while [ "$#" -gt 0 ]; do
     case "${1:-}" in
       --exit) exit_name="${2:?}"; shift 2 ;;
@@ -1142,6 +1143,81 @@ sb_cmd_relay() {
     default_transport="$SB_TRANSPORT"
   fi
 
+  # ---------- шаг 1: свой вход ----------
+  [ -n "$transport" ] || transport="$default_transport"
+  sb_ask_transport transport "$transport"
+  case "$transport" in
+    reality | ws) : ;;
+    *) sv_die "транспорт '${transport}' не поддерживается (ws | reality)" ;;
+  esac
+  SB_TRANSPORT="$transport"
+
+  if [ "$SB_TRANSPORT" = "ws" ]; then
+    [ -n "$domain" ] || sb_ask_domain domain "$SB_DOMAIN"
+    SB_DOMAIN="$domain"
+    SB_SNI="$domain"
+    if [ -z "$path" ]; then
+      if [ -n "$SB_WS_PATH" ] && [ "$SB_WS_PATH" != "/ws" ]; then
+        path="$SB_WS_PATH"
+      else
+        path="/ws-$(openssl rand -hex 6)"
+      fi
+      if sv_is_interactive; then
+        sv_ask path "путь websocket (текущий, меняй только осознанно)" "$path"
+      fi
+    fi
+    SB_WS_PATH="$path"
+    SB_WS_LISTEN="${listen_addr:-127.0.0.1}"
+    SB_WS_PORT="${ws_port:-$SB_WS_PORT}"
+    sv_ok "вход: наружу 443 через nginx, внутри ${SB_WS_LISTEN}:${SB_WS_PORT}${SB_WS_PATH}"
+  else
+    SB_PORT="${port:-$SB_PORT}"
+    if sv_is_interactive; then
+      if [ -z "$sni" ]; then
+        sv_ask sni "домен для маскировки (TLS 1.3 + h2; свой или публичный)" "$SB_SNI"
+      fi
+      sv_ask SB_PORT "порт для входа" "$SB_PORT"
+    fi
+    SB_SNI="${sni:-$SB_SNI}"
+    sb_preflight_port "$SB_PORT"
+  fi
+
+  if [ -z "$SB_UUID" ]; then
+    SB_UUID="$(sb_gen_uuid)"
+    sv_warn "uuid сгенерирован новый - клиентам потребуется новый профиль"
+  fi
+  if [ "$SB_TRANSPORT" = "reality" ]; then
+    if [ -z "$SB_REALITY_PRIVATE" ] || [ -z "$SB_REALITY_PUBLIC" ]; then
+      sb_gen_reality
+      sv_ok "reality-ключи для своего входа сгенерированы"
+    fi
+    if [ -z "$SB_SHORT_ID" ]; then
+      SB_SHORT_ID="$(sb_gen_short_id)"
+      SB_SHORT_IDS="$SB_SHORT_ID"
+      SB_SID_EMPTY=0
+    fi
+  fi
+
+  SB_ROLE="exit"
+  sv_plan \
+    "шаг 1 - вход: vless + ${SB_TRANSPORT}$(if [ "$SB_TRANSPORT" = ws ]; then printf ', %s%s через nginx' "$SB_DOMAIN" "$SB_WS_PATH"; else printf ', порт %s, sni %s' "$SB_PORT" "$SB_SNI"; fi)" \
+    "uuid:         $(sb_mask "$SB_UUID")"
+  sv_confirm "Поднимаем вход?" || sv_die "отменено пользователем"
+
+  if [ "$SB_TRANSPORT" = "ws" ]; then
+    sb_setup_nginx_ws
+  fi
+  tmp="$(mktemp "${TMPDIR:-/tmp}/sbox-cfg.XXXXXX")"
+  sb_render_config "$tmp"
+  if ! sb_apply_config "$tmp"; then
+    rm -f "$tmp"
+    sv_die "вход не применён, см. ${LOG_FILE}"
+  fi
+  rm -f "$tmp"
+  sb_state_save
+  sv_ok "вход поднят, узел пока работает как exit (трафик напрямую)"
+
+  # ---------- шаг 2: выход ----------
   if [ -z "$exit_name" ] && [ -f "$SB_EXITS_FILE" ] && sv_is_interactive; then
     sb_cmd_exits list
     sv_ask exit_name "какой выход использовать" "$(awk -F'\t' 'NF && $1 !~ /^#/ { print $1; exit }' "$SB_EXITS_FILE")"
@@ -1149,10 +1225,21 @@ sb_cmd_relay() {
   if [ -z "$exit_name" ] && [ -f "$SB_EXITS_FILE" ]; then
     exit_name="$(awk -F'\t' 'NF && $1 !~ /^#/ { print $1; exit }' "$SB_EXITS_FILE")"
   fi
-  if [ -z "$exit_name" ]; then
-    sv_die "каталог выходов пуст. Сначала на exit-узле возьми профиль, потом здесь: sbox exits add --paste"
+  if [ -z "$exit_name" ] && sv_is_interactive; then
+    sv_warn "каталог выходов пуст - посреднику некуда ходить"
+    if sv_confirm "Добавить первый выход (вставить профиль)?"; then
+      sb_cmd_exits paste || sv_die "профиль не добавлен"
+      exit_name="$(awk -F'\t' 'NF && $1 !~ /^#/ { print $1; exit }' "$SB_EXITS_FILE")"
+    fi
   fi
+  if [ -z "$exit_name" ]; then
+    sv_warn "выход не выбран - узел остался в режиме exit"
+    sv_log "позже: sbox exits add --paste, затем sbox switch --exit NAME"
+    return 0
+  fi
+
   sb_read_exit_row "$exit_name" || sv_die "выход '${exit_name}' не найден в ${SB_EXITS_FILE}"
+
   if [ -n "$SB_FOREIGN" ]; then
     sv_warn "в текущем конфиге есть разделы, которые шаблон не сохранит:${SB_FOREIGN}"
     if ! sv_confirm "Всё равно перегенерировать конфиг?"; then
@@ -1167,67 +1254,21 @@ sb_cmd_relay() {
     sv_ok "выход достижим: ${EX_HOST}:${EX_PORT}"
   fi
 
-  [ -n "$transport" ] || transport="$default_transport"
-  sb_ask_transport transport "$transport"
-  case "$transport" in
-    reality | ws) : ;;
-    *) sv_die "транспорт '${transport}' не поддерживается (ws | reality)" ;;
-  esac
-
   SB_ROLE="relay"
-  SB_TRANSPORT="$transport"
   SB_EXIT_NAME="$EX_NAME"
-
-  if [ "$SB_TRANSPORT" = "ws" ]; then
-    [ -n "$domain" ] || sb_ask_domain domain "$SB_DOMAIN"
-    SB_DOMAIN="$domain"
-    SB_SNI="$domain"
-    if [ -z "$path" ]; then
-      path="/ws-$(openssl rand -hex 6)"
-      if sv_is_interactive; then
-        sv_ask path "путь websocket для домашних (можно свой)" "$path"
-      fi
-    fi
-    SB_WS_PATH="$path"
-    SB_WS_LISTEN="${listen_addr:-127.0.0.1}"
-    SB_WS_PORT="${ws_port:-$SB_WS_PORT}"
-  else
-    SB_PORT="${port:-$SB_PORT}"
-    if sv_is_interactive; then
-      if [ -z "$sni" ]; then
-        sv_ask sni "домен для маскировки (TLS 1.3 + h2; свой или публичный)" "$SB_SNI"
-      fi
-      sv_ask SB_PORT "порт для входа" "$SB_PORT"
-    fi
-    SB_SNI="${sni:-$SB_SNI}"
-    sb_preflight_port "$SB_PORT"
-  fi
-
-  [ -n "$SB_UUID" ] || SB_UUID="$(sb_gen_uuid)"
-  if [ "$SB_TRANSPORT" = "reality" ]; then
-    if [ -z "$SB_REALITY_PRIVATE" ] || [ -z "$SB_REALITY_PUBLIC" ]; then
-      sb_gen_reality
-      sv_ok "reality-ключи для своего входа сгенерированы"
-    fi
-    if [ -z "$SB_SHORT_ID" ]; then SB_SHORT_ID="$(sb_gen_short_id)"; SB_SHORT_IDS="$SB_SHORT_ID"; SB_SID_EMPTY=0; fi
-  fi
-
   sv_plan \
-    "роль:       relay (посредник)" \
-    "вход:       vless + ${SB_TRANSPORT}$(if [ "$SB_TRANSPORT" = ws ]; then printf ', %s%s через nginx' "$SB_DOMAIN" "$SB_WS_PATH"; else printf ', порт %s, sni %s' "$SB_PORT" "$SB_SNI"; fi)" \
-    "выход:      ${EX_NAME} → ${EX_HOST}:${EX_PORT} (${EX_TRANSPORT})" \
-    "uuid:       $(sb_mask "$SB_UUID")"
-  sv_confirm "Применяем?" || sv_die "отменено пользователем"
-
-  if [ "$SB_TRANSPORT" = "ws" ]; then
-    sb_setup_nginx_ws
+    "шаг 2 - выход: ${EX_NAME} → ${EX_HOST}:${EX_PORT} (${EX_TRANSPORT})" \
+    "вход остаётся тот же"
+  if ! sv_confirm "Подключаем выход?"; then
+    sv_warn "узел остался в режиме exit"
+    return 0
   fi
 
   tmp="$(mktemp "${TMPDIR:-/tmp}/sbox-cfg.XXXXXX")"
   sb_render_config "$tmp"
   if ! sb_apply_config "$tmp"; then
     rm -f "$tmp"
-    sv_die "конфиг не применён, смотри лог: ${LOG_FILE}"
+    sv_die "выход не применён, узел остался в режиме exit (см. ${LOG_FILE})"
   fi
   rm -f "$tmp"
   sb_state_save
@@ -1238,10 +1279,8 @@ sb_cmd_relay() {
   if sb_cmd_selftest; then
     :
   else
-    sv_warn "сквозная проверка не прошла, конфиг оставлен. Дальше: sbox doctor"
+    sv_warn "сквозная проверка не прошла. Дальше: sbox doctor"
   fi
-
-  sv_finish
 }
 
 # --- ws: nginx + сертификат -------------------------------------------------
