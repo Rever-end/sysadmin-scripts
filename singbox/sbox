@@ -63,6 +63,7 @@ SB_WG_INTERFACE=""
 SB_DETECTED_CONF=0
 SB_VLESS=0
 SB_INBOUND_TYPE=""
+SB_SAMPLE=0
 
 SB_STATE_VARS="SB_ROLE SB_TRANSPORT SB_PORT SB_SNI SB_UUID SB_REALITY_PRIVATE SB_REALITY_PUBLIC SB_SHORT_ID SB_SHORT_IDS SB_SID_EMPTY SB_WS_PATH SB_WS_LISTEN SB_WS_PORT SB_DOMAIN SB_EMAIL SB_FP SB_EXIT_NAME SB_WG_INTERFACE"
 
@@ -303,6 +304,14 @@ sb_detect() {
   if [ "$(jq -r '(.route.rules // []) | length' "$j")" != "0" ]; then SB_FOREIGN="$SB_FOREIGN route.rules"; fi
   if [ "$(jq -r '(.experimental // {}) | length' "$j")" != "0" ]; then SB_FOREIGN="$SB_FOREIGN experimental"; fi
   if [ "$(jq -r '(.inbounds[0].multiplex // {}) | length' "$j")" != "0" ]; then SB_FOREIGN="$SB_FOREIGN multiplex"; fi
+  SB_SAMPLE=0
+  if [ "$SB_DETECTED_CONF" -eq 1 ] && command -v dpkg >/dev/null 2>&1; then
+    if dpkg -S "$SB_CONFIG" 2>/dev/null | grep -q '^sing-box:'; then
+      SB_SAMPLE=1
+      SB_ROLE="sample"
+    fi
+  fi
+
   if [ "$SB_TRANSPORT" = "reality" ] && [ -n "$SB_REALITY_PRIVATE" ] && [ -z "$SB_REALITY_PUBLIC" ]; then
     SB_REALITY_PUBLIC="$(sb_reality_pub_from_priv "$SB_REALITY_PRIVATE" || true)"
     if [ -z "$SB_REALITY_PUBLIC" ]; then
@@ -362,6 +371,7 @@ sb_report() {
     relay) role_word="relay (посредник)" ;;
     exit) role_word="exit (выход)" ;;
     foreign) role_word="чужой конфиг (не управляется sbox)" ;;
+    sample) role_word="пример из пакета (не настроен)" ;;
     *) role_word="не настроен" ;;
   esac
 
@@ -369,7 +379,7 @@ sb_report() {
     proto="не настроен"
   else
   if [ "$SB_VLESS" -eq 0 ]; then
-    proto="не vless (${SB_INBOUND_TYPE:-?}, порт ${SB_PORT}) - узел не под управлением sbox"
+    if [ "$SB_SAMPLE" -eq 1 ]; then proto="пример из пакета sing-box (${SB_INBOUND_TYPE:-?}, порт ${SB_PORT}) - перезапишется при настройке"; else proto="не vless (${SB_INBOUND_TYPE:-?}, порт ${SB_PORT}) - узел не под управлением sbox"; fi
   else
   case "$SB_TRANSPORT" in
     ws) proto="vless + ws, путь ${SB_WS_PATH}, слушает ${SB_WS_LISTEN}:${SB_WS_PORT}" ;;
@@ -561,7 +571,11 @@ sb_cmd_install() {
   sv_systemctl daemon-reload
   sv_systemctl enable "$SB_SERVICE"
 
-  if [ -f "$SB_CONFIG" ]; then
+  if [ -f "$SB_CONFIG" ] && command -v dpkg >/dev/null 2>&1 && dpkg -S "$SB_CONFIG" 2>/dev/null | grep -q '^sing-box:'; then
+    sv_warn "в конфиге пока пример из пакета - останавливаю sing-box, чтобы 8080 не торчал наружу"
+    sv_systemctl stop "$SB_SERVICE"
+    sv_warn "дальше: sbox exit или sbox relay"
+  elif [ -f "$SB_CONFIG" ]; then
     sv_systemctl restart "$SB_SERVICE"
     if [ "$DRY_RUN" -eq 0 ]; then
       sv_ok "LimitNOFILE фактически: $(systemctl show -p LimitNOFILE --value "$SB_SERVICE" 2>/dev/null || echo '?')"
