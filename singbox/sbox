@@ -2401,6 +2401,13 @@ sb_wizard() {
     return 0
   fi
 
+  if ! command -v "$SB_BIN" >/dev/null 2>&1; then
+    sv_warn "бинарь sing-box не установлен"
+    if sv_confirm "Поставить sing-box сейчас?"; then
+      sb_cmd_install
+    fi
+    return 0
+  fi
 
   if [ "$SB_DETECTED_CONF" -eq 0 ]; then
     printf 'sing-box на этом узле не настроен.\n\n'
@@ -2421,11 +2428,9 @@ sb_wizard() {
   while :; do
     printf 'что делаем?\n'
     printf '  1) подробный статус\n'
-    printf '  2) профиль для подключения\n'
-    if [ "$SB_ROLE" = "relay" ]; then
-      printf '  3) сменить выход\n'
-      printf '  4) каталог выходов\n'
-    fi
+    printf '  2) профиль для подключения (sing-box / mihomo / vless:// / sbox://)\n'
+    printf '  3) подключить выход (узел станет посредником)\n'
+    printf '  4) каталог выходов (добавить / проверить / удалить)\n'
     printf '  5) пересоздать вход\n'
     printf '  6) wireguard\n'
     printf '  7) диагностика\n'
@@ -2437,20 +2442,8 @@ sb_wizard() {
     case "${choice:-0}" in
       1) sb_cmd_status ;;
       2) sb_cmd_dump ;;
-      3)
-        if [ "$SB_ROLE" = "relay" ]; then
-          sb_cmd_switch
-        else
-          printf '  этот узел - выход, менять нечего\n'
-        fi
-        ;;
-      4)
-        if [ "$SB_ROLE" = "relay" ]; then
-          sb_cmd_exits_menu
-        else
-          printf '  каталог выходов нужен только посреднику\n'
-        fi
-        ;;
+      3) sb_cmd_switch ;;
+      4) sb_cmd_exits_menu ;;
       5)
         if [ "$SB_ROLE" = "relay" ]; then
           sb_cmd_relay
@@ -2459,7 +2452,7 @@ sb_wizard() {
         fi
         ;;
       6)
-        sb_cmd_wg_menu
+        sb_cmd_wg status
         printf '  команды: sbox wg add | status | del\n\n'
         ;;
       7) sb_cmd_doctor ;;
