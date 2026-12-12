@@ -224,7 +224,7 @@ fb_status() {
   if ! command -v fail2ban-client >/dev/null 2>&1; then
     sv_kv "установлен" "нет"
     sv_log "поставить и настроить: sysadmin-fail2ban install"
-    exit 0
+    return 0
   fi
   sv_kv "установлен" "да ($(fail2ban-client --version 2>/dev/null | head -1))"
   sv_kv "сервис" "$(systemctl is-active fail2ban 2>/dev/null || echo '?')"
@@ -233,7 +233,7 @@ fb_status() {
   jails="$(fail2ban-client status 2>/dev/null | awk -F'\t' '/Jail list/ { gsub(/,/, " "); print $2 }')"
   if [ -z "$jails" ]; then
     sv_warn "fail2ban не отвечает или джейлов нет"
-    exit 1
+    return 1
   fi
 
   local j bt ft mr counts ig
