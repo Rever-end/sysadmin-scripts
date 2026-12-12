@@ -77,7 +77,12 @@ fb_status() {
     sv_kv "findtime" "$(fb_dur "$ft")"
     sv_kv "maxretry" "$mr"
     sv_kv "забанено" "${counts:-0}"
-    ig="$(fail2ban-client get "$j" ignoreip 2>/dev/null | tr '\n' ' ' | sed 's/ *$//' || true)"
+    ig="$(fail2ban-client get "$j" ignoreip 2>/dev/null || true)"
+    if printf '%s' "$ig" | grep -q 'No IP address/network is ignored'; then
+      ig=""
+    else
+      ig="$(printf '%s\n' "$ig" | grep -v 'These IP addresses' | sed 's/^[|`[:space:]]*-*[[:space:]]*//' | tr '\n' ' ' | sed 's/ *$//')"
+    fi
     if [ -z "$ig" ]; then
       ig="$(grep -h '^[[:space:]]*ignoreip' /etc/fail2ban/jail.local /etc/fail2ban/jail.d/*.local /etc/fail2ban/jail.d/*.conf 2>/dev/null | tail -1 | sed 's/^[[:space:]]*ignoreip[[:space:]]*=[[:space:]]*//')"
     fi
