@@ -2459,11 +2459,15 @@ sb_wizard() {
       3) sb_cmd_switch ;;
       4) sb_cmd_exits_menu ;;
       5)
-        if [ "$SB_ROLE" = "relay" ]; then
-          sb_cmd_relay
-        else
-          sb_cmd_exit
-        fi
+        local want_role=""
+        sv_ask_choice want_role "что делаем с этим узлом?" \
+          "exit - только вход, трафик напрямую" \
+          "exit - только вход, трафик напрямую" \
+          "relay - вход + выход на посредника"
+        case "$want_role" in
+          relay*) sb_cmd_relay ;;
+          *) sb_cmd_exit ;;
+        esac
         ;;
       6)
         sb_cmd_wg status
