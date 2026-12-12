@@ -16,6 +16,7 @@
 set -euo pipefail
 
 SCRIPT_NAME="install-fail2ban"
+SELF_PATH="$(readlink -f "$0")"
 LIB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if [ -f "${LIB_DIR}/../lib/common.sh" ]; then
   # shellcheck source=lib/common.sh
@@ -140,6 +141,13 @@ fb_white() {
 }
 
 fb_menu() {
+  if ! command -v fail2ban-client >/dev/null 2>&1; then
+    sv_warn "fail2ban не установлен"
+    if sv_confirm "Поставить и настроить сейчас?"; then
+      "$SELF_PATH" install
+    fi
+    return 0
+  fi
   local ch ip jail
   while :; do
     sv_head "fail2ban"
@@ -155,7 +163,9 @@ fb_menu() {
     fi
     case "${ch:-0}" in
       1) fb_status ;;
-      2) sv_log "запусти: sysadmin-fail2ban install" ;;
+      2)
+        "$SELF_PATH" install
+        ;;
       3)
         printf 'IP для разбана: '
         if read -r ip && [ -n "$ip" ]; then

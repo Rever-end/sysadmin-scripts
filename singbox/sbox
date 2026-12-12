@@ -1265,7 +1265,7 @@ sb_cmd_relay() {
     "вход остаётся тот же"
   if ! sv_confirm "Подключаем выход?"; then
     sv_warn "узел остался в режиме exit"
-    sv_log "продолжить позже: sbox switch --exit ${EX_NAME}"
+    sv_log "позже: sbox → 4 (каталог) → 2 (добавить выход), затем 3 (сменить выход) → ${EX_NAME}"
     return 0
   fi
 
@@ -2026,6 +2026,13 @@ sb_cmd_dump() {
     printf '}\n'
   fi
 
+  printf '\n# ===== sbox:// (для каталога sbox) =====\n'
+  if [ "$no_secrets" -eq 1 ]; then
+    printf '(маскировано: запусти без --no-secrets)\n'
+  else
+    sb_profile_line
+    printf '\n'
+  fi
   if [ "$no_secrets" -eq 1 ]; then
     printf '\n(секреты замаскированы: --no-secrets)\n'
   fi
