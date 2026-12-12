@@ -310,6 +310,7 @@ sb_detect() {
     if [ -n "$_pkg_sum" ] && [ "$(md5sum "$SB_CONFIG" 2>/dev/null | awk '{print $1}')" = "$_pkg_sum" ]; then
       SB_SAMPLE=1
       SB_ROLE="sample"
+      SB_PORT="443"
       SB_DETECTED_CONF=0
     fi
   fi
