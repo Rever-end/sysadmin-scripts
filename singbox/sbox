@@ -1745,7 +1745,11 @@ sb_cmd_exits_menu() {
 # --- профиль sbox://v1 ------------------------------------------------------
 sb_parse_profile() {
   local s="$1" kv k v
-  s="$(printf '%s' "$s" | tr -d '\r' | sed 's/^[[:space:]"']*//; s/[[:space:]"']*$//')"
+  s="$(printf '%s' "$s" | tr -d '\r')"
+  s="$(printf '%s' "$s" | tr -d '"')"
+  s="$(printf '%s' "$s" | tr -d "'")"
+  s="$(printf '%s' "$s" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+
   P_NAME=""
   P_TR=""
   P_HOST=""
@@ -1756,10 +1760,13 @@ sb_parse_profile() {
   P_SID=""
   P_PATH=""
   P_FLOW=""
+  P_FP="chrome"
+
   case "$s" in
     sbox://v1\?*) s="${s#sbox://v1?}" ;;
     *) sv_die "это не профиль sbox://v1?...: ${s}" ;;
   esac
+
   local IFS='&'
   for kv in $s; do
     k="${kv%%=*}"
@@ -1775,9 +1782,11 @@ sb_parse_profile() {
       sid) P_SID="$v" ;;
       path) P_PATH="$v" ;;
       flow) P_FLOW="$v" ;;
+      fp) P_FP="$v" ;;
       *) : ;;
     esac
   done
+
   if [ "$P_TR" = "ws" ] && [ -n "$P_FLOW" ]; then
     sv_die "профиль невалиден: transport=ws несовместим с flow=${P_FLOW}"
   fi
