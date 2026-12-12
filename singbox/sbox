@@ -1745,6 +1745,7 @@ sb_cmd_exits_menu() {
 # --- профиль sbox://v1 ------------------------------------------------------
 sb_parse_profile() {
   local s="$1" kv k v
+  s="$(printf '%s' "$s" | tr -d '\r' | sed 's/^[[:space:]"']*//; s/[[:space:]"']*$//')"
   P_NAME=""
   P_TR=""
   P_HOST=""
