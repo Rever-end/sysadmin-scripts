@@ -28,6 +28,89 @@ else
   exit 1
 fi
 
+# --- статус (read-only) -----------------------------------------------------
+fb_dur() {
+  local s="$1"
+  case "$s" in
+    '' | *[!0-9-]*) printf '%s' "$s"; return 0 ;;
+    -1) printf 'навсегда'; return 0 ;;
+  esac
+  local d h m
+  d=$((s / 86400))
+  h=$(((s % 86400) / 3600))
+  m=$(((s % 3600) / 60))
+  if [ "$d" -gt 0 ]; then
+    printf '%sд %sч' "$d" "$h"
+  elif [ "$h" -gt 0 ]; then
+    printf '%sч %sм' "$h" "$m"
+  else
+    printf '%sм' "$m"
+  fi
+}
+
+fb_status() {
+  sv_init "$SCRIPT_NAME"
+  sv_head "fail2ban"
+  if ! command -v fail2ban-client >/dev/null 2>&1; then
+    sv_kv "установлен" "нет"
+    sv_log "поставить и настроить: sysadmin-fail2ban install"
+    exit 0
+  fi
+  sv_kv "установлен" "да ($(fail2ban-client --version 2>/dev/null | head -1))"
+  sv_kv "сервис" "$(systemctl is-active fail2ban 2>/dev/null || echo '?')"
+
+  local jails
+  jails="$(fail2ban-client status 2>/dev/null | awk -F'\t' '/Jail list/ { gsub(/,/, " "); print $2 }')"
+  if [ -z "$jails" ]; then
+    sv_warn "fail2ban не отвечает или джейлов нет"
+    exit 1
+  fi
+
+  local j bt ft mr counts ig
+  for j in $jails; do
+    bt="$(fail2ban-client get "$j" bantime 2>/dev/null || echo '?')"
+    ft="$(fail2ban-client get "$j" findtime 2>/dev/null || echo '?')"
+    mr="$(fail2ban-client get "$j" maxretry 2>/dev/null || echo '?')"
+    counts="$(fail2ban-client status "$j" 2>/dev/null | awk -F'\t' '/Currently banned/ {print $2}' | tr -d ' ')"
+    sv_head "jail ${j}"
+    sv_kv "bantime" "$(fb_dur "$bt")"
+    sv_kv "findtime" "$(fb_dur "$ft")"
+    sv_kv "maxretry" "$mr"
+    sv_kv "забанено" "${counts:-0}"
+    ig="$(fail2ban-client get "$j" ignoreip 2>/dev/null | tr '\n' ' ' | sed 's/ *$//' || true)"
+    if [ -z "$ig" ]; then
+      ig="$(grep -h '^[[:space:]]*ignoreip' /etc/fail2ban/jail.local /etc/fail2ban/jail.d/*.local /etc/fail2ban/jail.d/*.conf 2>/dev/null | tail -1 | sed 's/^[[:space:]]*ignoreip[[:space:]]*=[[:space:]]*//')"
+    fi
+    sv_kv "игнор" "${ig:-не задан}"
+  done
+
+  sv_head "источник настроек"
+  if grep -q 'sysadmin:fail2ban' /etc/fail2ban/jail.d/99-sysadmin.local 2>/dev/null; then
+    sv_kv "дроп-ин" "/etc/fail2ban/jail.d/99-sysadmin.local (наш)"
+  else
+    sv_kv "дроп-ин" "нашего нет"
+  fi
+  if [ -f /etc/fail2ban/jail.local ]; then
+    sv_kv "jail.local" "есть (наши значения из дроп-ина имеют приоритет)"
+  else
+    sv_kv "jail.local" "нет"
+  fi
+  printf '\n'
+}
+
+# Разбор первого аргумента: без аргументов - только статус.
+case "${1:-}" in
+  '' | status | show)
+    sv_require_root
+    fb_status
+    exit 0
+    ;;
+  install | setup)
+    shift
+    ;;
+  *) : ;;
+esac
+
 # --- параметры по умолчанию -------------------------------------------------
 BAN_HOURS="1"
 FIND_TIME="10m"
