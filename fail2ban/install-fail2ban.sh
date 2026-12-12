@@ -28,6 +28,166 @@ else
   exit 1
 fi
 
+# --- действия ---------------------------------------------------------------
+FB_PERM_JAIL="sysadmin-perm"
+FB_DROPIN="/etc/fail2ban/jail.d/99-sysadmin.local"
+
+fb_jails() {
+  fail2ban-client status 2>/dev/null | awk -F'\t' '/Jail list/ { gsub(/,/, " "); print $2 }'
+}
+
+fb_require_client() {
+  command -v fail2ban-client >/dev/null 2>&1 || sv_die "fail2ban не установлен: sysadmin-fail2ban install"
+  systemctl is-active --quiet fail2ban 2>/dev/null || sv_die "fail2ban не запущен: systemctl start fail2ban"
+}
+
+fb_unban() {
+  local ip="$1" jail="${2:-}" j found=0
+  [ -n "$ip" ] || sv_die "нужен IP: sysadmin-fail2ban unban 1.2.3.4"
+  fb_require_client
+  if [ -n "$jail" ]; then
+    fail2ban-client set "$jail" unbanip "$ip" >/dev/null 2>&1 || sv_die "не удалось разбанить ${ip} в ${jail}"
+    sv_ok "${ip} разбанен в ${jail}"
+    return 0
+  fi
+  for j in $(fb_jails); do
+    if fail2ban-client status "$j" 2>/dev/null | grep -q "$ip"; then
+      fail2ban-client set "$j" unbanip "$ip" >/dev/null 2>&1 && sv_ok "${ip} разбанен в ${j}" && found=1
+    fi
+  done
+  if [ "$found" -eq 0 ]; then
+    sv_warn "${ip} нигде не забанен"
+  fi
+}
+
+fb_ensure_perm_jail() {
+  if grep -q "^\[${FB_PERM_JAIL}\]" "$FB_DROPIN" 2>/dev/null; then
+    return 0
+  fi
+  if ! grep -q 'sysadmin:fail2ban' "$FB_DROPIN" 2>/dev/null; then
+    sv_die "нашего дроп-ина нет - сначала: sysadmin-fail2ban install"
+  fi
+  sv_warn "добавляю в ${FB_DROPIN} джейл ${FB_PERM_JAIL} (ручные вечные баны)"
+  sv_backup_file "$FB_DROPIN"
+  {
+    printf '\n; ручные вечные баны: сюда банят только командой, по логам фильтр не срабатывает\n'
+    printf '[%s]\n' "$FB_PERM_JAIL"
+    printf 'enabled   = true\n'
+    printf 'filter    = sysadmin-noop\n'
+    printf 'logpath   = /var/log/fail2ban.log\n'
+    printf 'backend   = polling\n'
+    printf 'bantime   = -1\n'
+    printf 'findtime  = 1d\n'
+    printf 'maxretry  = 1\n'
+  } >>"$FB_DROPIN"
+  sv_note_change "добавлен джейл ${FB_PERM_JAIL}"
+
+  if [ ! -f /etc/fail2ban/filter.d/sysadmin-noop.conf ]; then
+    printf '# пустой фильтр: нужен только для ручных банов\n[Definition]\nfailregex = ^SYSADMIN_NEVER_MATCH_THIS$\nignoreregex =\n' >/tmp/noop.conf
+    sv_write_file /etc/fail2ban/filter.d/sysadmin-noop.conf /tmp/noop.conf 0644
+    rm -f /tmp/noop.conf
+  fi
+  fail2ban-client -t >/dev/null 2>&1 || sv_die "конфиг не проходит проверку, см. journalctl -u fail2ban"
+  fail2ban-client reload >/dev/null 2>&1 || true
+  sleep 1
+}
+
+fb_ban() {
+  local ip="$1" jail="${2:-sshd}" perm="${3:-0}"
+  [ -n "$ip" ] || sv_die "нужен IP: sysadmin-fail2ban ban 1.2.3.4 [--permanent] [--jail sshd]"
+  fb_require_client
+  if [ "$perm" -eq 1 ]; then
+    fb_ensure_perm_jail
+    jail="$FB_PERM_JAIL"
+  fi
+  fail2ban-client set "$jail" banip "$ip" >/dev/null 2>&1 || sv_die "не удалось забанить ${ip} в ${jail}"
+  if [ "$jail" = "$FB_PERM_JAIL" ]; then
+    sv_ok "${ip} забанен НАВСЕГДА (${jail})"
+  else
+    sv_ok "${ip} забанен в ${jail}"
+  fi
+}
+
+fb_white() {
+  local action="$1" ip="$2" line
+  [ -n "$action" ] && [ -n "$ip" ] || sv_die "нужно: sysadmin-fail2ban white add|del 1.2.3.4"
+  if ! grep -q 'sysadmin:fail2ban' "$FB_DROPIN" 2>/dev/null; then
+    sv_warn "нашего дроп-ина нет - сначала sysadmin-fail2ban install (он перезапишет конфиг под наш)"
+    exit 1
+  fi
+  line="$(grep -m1 '^ignoreip' "$FB_DROPIN" 2>/dev/null || true)"
+  [ -n "$line" ] || sv_die "в дроп-ине нет строки ignoreip"
+  sv_backup_file "$FB_DROPIN"
+  case "$action" in
+    add)
+      if printf ' %s ' "$line" | grep -q " $ip "; then
+        sv_ok "${ip} уже в белом списке"
+        return 0
+      fi
+      sed -i "s@^ignoreip = .*@${line} ${ip}@" "$FB_DROPIN"
+      sv_note_change "ignoreip += ${ip}"
+      sv_ok "${ip} добавлен в белый список"
+      ;;
+    del)
+      sed -i "s@^\(ignoreip = .*\) ${ip}\([[:space:]]\|\$\)@\1\2@" "$FB_DROPIN"
+      sv_note_change "ignoreip -= ${ip}"
+      sv_ok "${ip} убран из белого списка"
+      ;;
+    *) sv_die "white: только add или del" ;;
+  esac
+  fail2ban-client -t >/dev/null 2>&1 || sv_die "конфиг не прошёл проверку"
+  fail2ban-client reload >/dev/null 2>&1 || true
+}
+
+fb_menu() {
+  local ch ip jail
+  while :; do
+    sv_head "fail2ban"
+    printf '  1) статус\n'
+    printf '  2) установить/настроить заново\n'
+    printf '  3) разбанить IP\n'
+    printf '  4) забанить IP (на время / навсегда)\n'
+    printf '  5) белый список (add / del)\n'
+    printf '  0) выход\n'
+    printf 'выбор [0]: '
+    if ! read -r ch; then
+      return 0
+    fi
+    case "${ch:-0}" in
+      1) fb_status ;;
+      2) sv_log "запусти: sysadmin-fail2ban install" ;;
+      3)
+        printf 'IP для разбана: '
+        if read -r ip && [ -n "$ip" ]; then
+          fb_unban "$ip"
+        fi
+        ;;
+      4)
+        printf 'IP для бана: '
+        if read -r ip && [ -n "$ip" ]; then
+          printf 'навсегда? (y/n) [n]: '
+          if read -r ch2 && [ "${ch2:-n}" = "y" ]; then
+            fb_ban "$ip" sshd 1
+          else
+            fb_ban "$ip" sshd 0
+          fi
+        fi
+        ;;
+      5)
+        printf 'add или del: '
+        if read -r ch2 && [ -n "$ch2" ]; then
+          printf 'IP: '
+          if read -r ip && [ -n "$ip" ]; then
+            fb_white "$ch2" "$ip"
+          fi
+        fi
+        ;;
+      0 | q | Q) return 0 ;;
+      *) sv_warn "нет такого пункта" ;;
+    esac
+  done
+}
+
 # --- статус (read-only) -----------------------------------------------------
 fb_dur() {
   local s="$1"
@@ -105,9 +265,53 @@ fb_status() {
 
 # Разбор первого аргумента: без аргументов - только статус.
 case "${1:-}" in
-  '' | status | show)
+  '')
+    sv_require_root
+    if [ -t 0 ]; then
+      fb_status
+      fb_menu
+    else
+      fb_status
+    fi
+    exit 0
+    ;;
+  status | show)
     sv_require_root
     fb_status
+    exit 0
+    ;;
+  unban)
+    shift
+    sv_require_root
+    sv_init "$SCRIPT_NAME"
+    fb_unban "${1:-}" "${2:-}"
+    sv_finish
+    exit 0
+    ;;
+  ban)
+    shift
+    sv_require_root
+    sv_init "$SCRIPT_NAME"
+    FB_PERM=0
+    FB_JAIL="sshd"
+    FB_IP=""
+    while [ "$#" -gt 0 ]; do
+      case "${1:-}" in
+        --permanent) FB_PERM=1; shift ;;
+        --jail) FB_JAIL="${2:?нужно имя джейла}"; shift 2 ;;
+        *) FB_IP="$1"; shift ;;
+      esac
+    done
+    fb_ban "$FB_IP" "$FB_JAIL" "$FB_PERM"
+    sv_finish
+    exit 0
+    ;;
+  white)
+    shift
+    sv_require_root
+    sv_init "$SCRIPT_NAME"
+    fb_white "${1:-}" "${2:-}"
+    sv_finish
     exit 0
     ;;
   install | setup)
@@ -144,6 +348,11 @@ fail2ban: sshd + recidive, ротация лога 500M.
   --nginx-access-log PATH  включить jail для nginx basic auth по этому логу
   --nginx-maxretry N       порог для nginx jail (по умолчанию 10)
   --no-install             не ставить пакет, только конфиг
+  status                   показать джейлы и действующие значения (по умолчанию)
+  install                  установить и настроить заново
+  unban IP [JAIL]          разбанить адрес (без JAIL - по всем джейлам)
+  ban IP [--permanent] [--jail J]   забанить; --permanent = навсегда
+  white add|del IP         добавить/убрать адрес в белом списке
   --rollback[=TS]          откатить изменения этого скрипта
 EOF
   sv_common_help
