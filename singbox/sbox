@@ -305,17 +305,12 @@ sb_detect() {
   if [ "$(jq -r '(.experimental // {}) | length' "$j")" != "0" ]; then SB_FOREIGN="$SB_FOREIGN experimental"; fi
   if [ "$(jq -r '(.inbounds[0].multiplex // {}) | length' "$j")" != "0" ]; then SB_FOREIGN="$SB_FOREIGN multiplex"; fi
   SB_SAMPLE=0
-  if [ "$SB_DETECTED_CONF" -eq 1 ] && command -v dpkg >/dev/null 2>&1; then
-    if dpkg -S "$SB_CONFIG" 2>/dev/null | grep -q '^sing-box:'; then
+  if [ "$SB_DETECTED_CONF" -eq 1 ] && command -v dpkg-query >/dev/null 2>&1; then
+    _pkg_sum="$(dpkg-query -W -f='${Conffiles}' sing-box 2>/dev/null | awk -v p="$SB_CONFIG" '{ for (i = 1; i < NF; i++) if ($i == p) { print $(i + 1); exit } }')"
+    if [ -n "$_pkg_sum" ] && [ "$(md5sum "$SB_CONFIG" 2>/dev/null | awk '{print $1}')" = "$_pkg_sum" ]; then
       SB_SAMPLE=1
       SB_ROLE="sample"
-    fi
-  fi
-
-  if [ "$SB_TRANSPORT" = "reality" ] && [ -n "$SB_REALITY_PRIVATE" ] && [ -z "$SB_REALITY_PUBLIC" ]; then
-    SB_REALITY_PUBLIC="$(sb_reality_pub_from_priv "$SB_REALITY_PRIVATE" || true)"
-    if [ -z "$SB_REALITY_PUBLIC" ]; then
-      sv_warn "не смог вычислить публичный Reality-ключ: укажи --public-key для dump"
+      SB_DETECTED_CONF=0
     fi
   fi
 }
